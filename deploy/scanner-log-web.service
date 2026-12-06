@@ -1,0 +1,13 @@
+[Unit]
+Description=scanner-log web UI
+After=network-online.target
+
+[Service]
+User=scanner
+EnvironmentFile=-/etc/scanner-log.env
+ExecStart=/opt/scanner-log/.venv/bin/scanner-log-web
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

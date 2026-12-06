@@ -1,0 +1,146 @@
+# scanner-log
+
+Logs, records and transcribes everything a **Uniden BCD436HP** scanner hears.
+
+- Polls the scanner's USB serial port with the `GLG` remote command (5×/sec) to get
+  squelch state, frequency/TGID, and system › department › channel names.
+- Captures the scanner's headphone audio through a USB audio interface (CUBILUX HLMS-C4)
+  and cuts it into one MP3 per transmission, using squelch + TGID changes as boundaries.
+- Transcribes each call locally with [faster-whisper](https://github.com/SYSTRAN/faster-whisper)
+  (CPU, int8; no cloud APIs).
+- Stores everything in SQLite and serves a searchable web UI with audio playback on port 8080.
+- **Hourly analyzer** (local LLM, `qwen3.5:9b` on Ollama, CPU only) groups calls into
+  incidents, rates how interesting they are, decides in code whether they're near your home town,
+  alerts, and writes a "today so far" briefing. Also pulls NWS weather alerts.
+
+## Web UI
+
+| Page | What |
+|---|---|
+| `/today` | briefing, alerts, weather, incidents: *Near you*, *Around the county*, routine (collapsed); browse by day |
+| `/incident/<id>` | one incident's radio traffic across channels in time order, with **play all** |
+| `/conversations` | back-and-forth on each channel (calls < 2 min apart), filter by day/channel/words, **play all** |
+| `/` | every call, live, searchable |
+| `/system` | job control + diagnostics: run the analyzer now, rebuild today's summary, retry failed transcriptions; live job progress, run history, analyzer log, recorder/whisper/LLM/storage/service health |
+
+**On-demand runs without privileges:** the web app (user `scanner`) writes
+`/var/lib/scanner-log/analyze.request`; `scanner-log-analyze.path` sees it and starts the same
+`scanner-log-analyze.service` the hourly timer uses, so runs never overlap (a request made during a
+run starts right after it). The analyzer deletes the file as it starts and logs to
+`/var/lib/scanner-log/analyze.log`.
+
+## Analyzer: who decides what
+
+Code decides the facts; the LLM only groups, rates and writes.
+
+| Decided by code | Decided by the LLM |
+|---|---|
+| which calls are new; times; channels; counts | which calls form one incident (validated: ids must be real, one incident per call, "everything is one incident" answers rejected) |
+| **near home**: `places.py` matches the town name, local road/place names from OpenStreetMap (`data/places.json`), and your own watch list | title, summary, category, interest 1–5 |
+| alert thresholds: near & interest ≥ 3, or anything ≥ 5; re-alert only on escalation | the daily briefing's wording |
+
+Interest scale: 5 major (structure fire, serious crash, standoff) · 4 notable (vehicle fire, rescue, highway blocked) ·
+3 interesting/unusual (kitten in a storm drain, loose cows) · 2 routine · 1 trivial.
+
+"Near" evidence: your town's name (`HOME_NAME`/`HOME_ALIASES`, incl. Whisper misspellings) = 3, a *distinctive* local name = 2 (a name that
+doesn't exist anywhere else within 30 km), a generic local name (Main Street, Subway) = 1; near at ≥ 2.
+Build the place list with `tools/build_places.py LAT LON > /etc/scanner-log/places.json` (Map data © OpenStreetMap
+contributors, ODbL). Personal places go in `/etc/scanner-log/places.local.json`: `{"watch": ["Your Street"]}`.
+
+Runs from `scanner-log-analyze.timer` at :05 every hour; a busy hour (~90 calls) takes ~5–7 min on the CPU.
+Run by hand: `sudo -u scanner env $(grep -v '^#' /etc/scanner-log.env | xargs) /opt/scanner-log/.venv/bin/scanner-log-analyze`
+or simply `systemctl start scanner-log-analyze`. History: `analyzer_runs` table, `/api/status`.
+
+### Map links and distance estimate
+
+Each incident with a location gets a **🗺 map** chip (Google Maps search for the cleaned-up spoken location) and,
+when it can be placed, a **≈ distance + direction from home** chip (`≈4.2 mi SW`). `geo.py` does this in code:
+it strips cross-street chatter, turns spoken county-road letters into codes ("Double V Victor" → `VV`,
+"X-ray" → `X`), then asks OpenStreetMap Nominatim with looser and looser queries (address → road → first road
+of an intersection → town), and falls back to the gazetteer coordinates of matched local places. Hover the chip
+to see what it matched and how precise it is (address / road / place / town / local); road-level answers are the
+middle of some stretch of that road, so treat them as rough. It is display-only: **near** still comes from `places.py`.
+
+Nominatim gets only the incident address (never the home point), at most 1 request/s, 40 per analyzer run,
+with every answer cached in the `geocache` table. Settings: `HOME_LATLON`, `GEO_REGION` (e.g. `Wisconsin`),
+`GEOCODE=0` to turn lookups off, `GEOCODE_VIEWBOX`, `GEOCODE_MAX_PER_RUN`. Backfill older incidents:
+`set -a; . /etc/scanner-log.env; set +a; runuser -u scanner -- env DATA_DIR=$DATA_DIR /opt/scanner-log/.venv/bin/python -m scanner_log.geo 14`.
+Alerts include the estimate too.
+
+### Phone alerts
+
+Alerts always show on `/today`. To also push them to a phone via Home Assistant, create a long-lived token in HA
+(profile → Security → Long-lived access tokens, name it `scanner-log`) and set `HA_URL`, `HA_TOKEN`, `HA_NOTIFY`
+in `/etc/scanner-log.env` (mode 600). Tapping the notification opens the incident page.
+
+### Not included: court records
+
+Wisconsin Circuit Court Access (WCCA) forbids automated scraping in its terms; the supported route is its paid
+data subscription. Not wired in.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `scanner_log/glg.py` | `GLG` reply parser |
+| `scanner_log/segmenter.py` | squelch/metadata → call boundaries (pure, unit-tested) |
+| `scanner_log/recorder.py` | serial poller, audio capture, call writer, whisper worker |
+| `scanner_log/web.py` | Flask UI + `/api/calls`, `/api/status` |
+| `scanner_log/analyze.py` | hourly incidents / alerts / digest job |
+| `scanner_log/config.py` | your area: `HOME_NAME`, `HOME_LATLON`, `AREA`, ... (all from the env file) |
+| `scanner_log/places.py` | "near home" matching against the OSM place list |
+| `scanner_log/geo.py` | map links + distance estimates |
+| `scanner_log/conversations.py` | per-channel conversation grouping |
+| `scanner_log/llm.py`, `notify.py` | Ollama client, Home Assistant push |
+| `tools/build_places.py` | regenerate the gazetteer from OpenStreetMap |
+| `deploy/` | systemd units, env example, `install.sh` |
+
+## Deploy (Debian/Ubuntu, bare metal or an LXC)
+
+```sh
+git clone https://github.com/preservedpie/scanner-log.git /opt/scanner-log/src
+/opt/scanner-log/src/deploy/install.sh        # re-run after git pull to update
+$EDITOR /etc/scanner-log.env                  # set HOME_NAME, HOME_LATLON, AREA, ...
+/opt/scanner-log/src/tools/build_places.py LAT LON > /etc/scanner-log/places.json
+journalctl -fu scanner-log-recorder
+```
+
+Config lives in `/etc/scanner-log.env` (see `deploy/scanner-log.env.example` and `scanner_log/config.py`).
+Needs `ffmpeg` and an [Ollama](https://ollama.com) server for the analyzer.
+Data: `/var/lib/scanner-log/{calls.db,audio/YYYY/MM/DD/*.mp3,models/}`.
+
+### Host side (if you run it in a Proxmox LXC)
+
+In an unprivileged container, A udev rule on the host makes the scanner's tty and the
+audio interface world-accessible and gives the tty a stable name:
+
+```
+# /etc/udev/rules.d/99-scanner.rules
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1965", ATTRS{idProduct}=="001a", MODE="0666", SYMLINK+="bcd436hp"
+SUBSYSTEM=="sound", ATTRS{idVendor}=="0bda", ATTRS{idProduct}=="4dc7", MODE="0666"
+```
+
+and `/etc/pve/lxc/<ctid>.conf` has:
+
+```
+lxc.cgroup2.devices.allow: c 116:* rwm
+lxc.cgroup2.devices.allow: c 166:* rwm
+lxc.mount.entry: /dev/snd dev/snd none bind,optional,create=dir
+lxc.mount.entry: /dev/bcd436hp dev/bcd436hp none bind,optional,create=file
+```
+
+If the scanner is unplugged/replugged, restart the container (`pct reboot <ctid>`) so the
+tty bind-mount points at the new device node.
+
+## Gotchas
+
+- The scanner's headphone output follows its **volume** setting. At `VOL,0` nothing is recorded.
+  Check/set over serial with `VOL` / `VOL,12` (the service does not change it).
+- Whisper hallucinates on static; segments with `no_speech_prob >= 0.6` are dropped and
+  VAD filtering is on. Add local place names to `WHISPER_PROMPT` for better accuracy.
+
+## Tests
+
+```sh
+pip install -e '.[test]' && pytest
+```

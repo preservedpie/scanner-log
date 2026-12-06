@@ -1,0 +1,14 @@
+[Unit]
+Description=scanner-log recorder (BCD436HP audio + GLG metadata + whisper)
+After=network-online.target sound.target
+
+[Service]
+User=scanner
+EnvironmentFile=-/etc/scanner-log.env
+ExecStart=/opt/scanner-log/.venv/bin/scanner-log-recorder
+Restart=always
+RestartSec=5
+Nice=5
+
+[Install]
+WantedBy=multi-user.target

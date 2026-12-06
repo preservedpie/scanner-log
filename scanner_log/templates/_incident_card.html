@@ -1,0 +1,18 @@
+<a class="card {{ 'near' if inc.near }}" href="/incident/{{ inc.id }}">
+  <div class="top">
+    <span class="badge i{{ inc.interest }}">{{ inc.interest }}</span>
+    <span class="cat">{{ inc.category }}</span>
+    <b class="ttl">{{ inc.title }}</b>
+    <span class="when">{{ inc.first_call_at|hm }}{% if inc.last_call_at - inc.first_call_at > 120 %}–{{ inc.last_call_at|hm }}{% endif %}</span>
+  </div>
+  <div class="text">{{ inc.summary }}</div>
+  <div>
+    {% if inc.location %}<span class="chip">📍 {{ inc.location }}</span>{% endif %}
+    {% set g = inc.geo %}
+    {% if g and g.mi is defined %}<span class="chip dist" title="Estimated from {{ g.kind }}: {{ g.label }}">{{ g.text }}{% if g.kind in ('town', 'local') %} · {{ g.kind }}{% endif %}</span>{% endif %}
+    {% if g and g.maps %}<span class="chip map" role="link" tabindex="0" data-map="{{ g.maps }}" title="Open in Google Maps">🗺 map</span>{% endif %}
+    {% for h in inc.hits %}<span class="chip near">{{ h }}</span>{% endfor %}
+    <span class="chip">{{ inc.ncalls }} calls · {{ inc.channels|join(', ') }}</span>
+    {% if inc.status == 'open' %}<span class="chip">ongoing</span>{% endif %}
+  </div>
+</a>

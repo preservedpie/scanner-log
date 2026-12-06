@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}{{ inc.title }}{% endblock %}
+{% block main %}
+<p><a href="/today?date={{ day }}">‹ {{ day }}</a></p>
+<h1 style="font-size:20px;color:var(--ink);text-transform:none;letter-spacing:0">
+  <span class="badge i{{ inc.interest }}">{{ inc.interest }}</span> {{ inc.title }}</h1>
+<div class="dim">{{ inc.category }} · {{ inc.first_call_at|ts }} – {{ inc.last_call_at|hm }} · {{ 'ongoing' if inc.status == 'open' else 'closed' }}</div>
+<div style="margin:6px 0">
+  {% if inc.location %}<span class="chip">📍 {{ inc.location }}</span>{% endif %}
+  {% set g = geo %}
+  {% if g and g.mi is defined %}<span class="chip dist" title="Estimated from {{ g.kind }}: {{ g.label }}">{{ g.text }}{% if g.kind in ('town', 'local') %} · {{ g.kind }}{% endif %}</span>{% endif %}
+    {% if g and g.maps %}<span class="chip map" role="link" tabindex="0" data-map="{{ g.maps }}" title="Open in Google Maps">🗺 map</span>{% endif %}
+  {% for h in hits %}<span class="chip near">{{ h }}</span>{% endfor %}
+</div>
+<p class="text">{{ inc.summary }}</p>
+<p class="dim" style="font-size:12px">Summary written by a local AI from the transcripts below. Transcripts are machine-made and can be wrong; the audio is the source of truth.</p>
+
+<h2>Radio traffic ({{ calls|length }} calls) <button class="playall" data-target="tl">▶ play all</button></h2>
+<div class="tl" id="tl">
+{% for c in calls %}
+  <div class="row">
+    <div class="t">{{ c.started_at|hms }}</div>
+    <div><span class="ch">{{ c.department }} › {{ c.channel }}</span>
+      <div class="text {{ '' if c.transcript else 'empty' }}">{{ c.transcript or '[no speech]' }}</div></div>
+    {% if c.audio_path %}<audio controls preload="none" src="/audio/{{ c.audio_path }}"></audio>{% endif %}
+  </div>
+{% endfor %}
+</div>
+{% endblock %}

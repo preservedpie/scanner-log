@@ -1,0 +1,167 @@
+{% extends "base.html" %}
+{% block title %}System{% endblock %}
+{% block style %}
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px; margin-top:12px }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:4px; padding:10px 14px }
+  .panel h3 { margin:0 0 8px; font-size:12px; color:var(--dim); text-transform:uppercase; letter-spacing:.1em; display:flex; gap:8px; align-items:center }
+  .kv { display:grid; grid-template-columns:150px 1fr; gap:3px 10px }
+  .kv .k { color:var(--dim) }
+  .ok { color:var(--green) } .warn { color:var(--amber) } .bad { color:var(--red) }
+  .pill { display:inline-block; padding:0 8px; border-radius:10px; font-size:12px; border:1px solid currentColor }
+  .job { background:var(--panel2); border:1px solid var(--line); border-left:3px solid var(--amber); padding:12px 14px; margin-top:12px; border-radius:4px }
+  .job.running { border-left-color:var(--green) } .job .phase { font-size:16px; margin:4px 0 }
+  .actions { display:flex; gap:10px; flex-wrap:wrap; margin-top:10px }
+  .actions form { margin:0 }
+  .meter { height:6px; background:var(--bg); border-radius:3px; overflow:hidden; margin-top:6px }
+  .meter i { display:block; height:100%; background:var(--green) }
+  table { border-collapse:collapse; width:100%; font-size:13px }
+  th { text-align:left; color:var(--dim); font-weight:normal; border-bottom:1px solid var(--line); padding:4px 8px 4px 0 }
+  td { border-bottom:1px solid var(--line); padding:4px 8px 4px 0; vertical-align:top }
+  td.n { text-align:right } td.err { color:var(--red); max-width:340px; overflow-wrap:anywhere }
+  .bars { display:flex; align-items:flex-end; gap:2px; height:70px; margin-top:6px }
+  .bars div { flex:1; background:var(--amber); opacity:.75; min-height:1px }
+  .bars div:hover { opacity:1 }
+  .axis { display:flex; justify-content:space-between; color:var(--dim); font-size:11px }
+  pre.log { background:#0b0d09; border:1px solid var(--line); padding:8px 10px; max-height:360px; overflow:auto; font-size:12px; line-height:1.4; margin:0; white-space:pre-wrap }
+  pre.log .e { color:var(--red) } pre.log .w { color:var(--amber) } pre.log .a { color:var(--green) }
+  .wide { grid-column:1/-1 }
+  .tablewrap { overflow-x:auto }
+{% endblock %}
+{% block main %}
+{% if msg %}<div class="flash">{{ msg }}</div>{% endif %}
+
+{% set job = s.job %}{% set p = job.progress %}
+<div class="job {{ job.state }}" id="job">
+  <div><span class="pill {{ 'ok' if job.state == 'running' else 'warn' if job.state == 'queued' else 'dim' }}" id="job-state">{{ job.state }}</span>
+    <span class="dim">analyzer job</span></div>
+  <div class="phase" id="job-phase">
+    {% if job.state == 'running' %}{{ p.phase }}{% elif job.state == 'queued' %}waiting to start…{% else %}
+    last run {{ p.finished|ago if p.finished else 'unknown' }}{% if p.result == 'error' %} · <span class="bad">failed</span>{% endif %}{% endif %}
+  </div>
+  <div class="dim" id="job-detail">
+    {% if job.state == 'running' %}run #{{ p.run }} · {{ p.mode }} · {{ p.trigger }} · started {{ p.started|ago }}{% if job.avg_seconds %} · typical run {{ job.avg_seconds|dur }}{% endif %}{% endif %}
+    {% if job.next_run %}{% if job.state == 'running' %} · {% endif %}next scheduled run {{ job.next_run|ago }} ({{ job.next_run|hm }}){% endif %}
+  </div>
+  <div class="meter" id="job-meter" {% if not (job.state == 'running' and p.chunks) %}hidden{% endif %}><i style="width:{{ ((p.chunk or 0) - 1) / (p.chunks or 1) * 100 }}%"></i></div>
+  <div class="actions">
+    <form method="post" action="/system/analyze"><input type="hidden" name="mode" value="full">
+      <button title="Group new calls into incidents, check alerts, refresh weather and today's summary">▶ Run analyzer now</button></form>
+    <form method="post" action="/system/analyze"><input type="hidden" name="mode" value="digest">
+      <button title="Skip new calls; just rewrite today's summary and refresh weather (one LLM call)">↻ Rebuild today's summary only</button></form>
+    <form method="post" action="/system/retry-transcripts" onsubmit="return confirm('Re-run whisper on {{ s.db.failed }} failed call(s)?')">
+      <button {% if not s.db.failed %}disabled title="No failed transcriptions"{% endif %}>↻ Retry failed transcriptions ({{ s.db.failed }})</button></form>
+  </div>
+  <div class="dim" style="font-size:12px;margin-top:6px">A run started here is the same job as the hourly one; if one is already going, yours starts right after it.
+    {{ s.db.unanalyzed }} call(s) recorded since the last analyzed call.</div>
+</div>
+
+<div class="grid">
+  {% set r = s.recorder %}
+  <div class="panel"><h3>Recorder</h3><div class="kv">
+    <span class="k">heartbeat</span><span class="{{ 'ok' if r.heartbeat_age is not none and r.heartbeat_age < 15 else 'bad' }}">{{ '%.0fs ago'|format(r.heartbeat_age) if r.heartbeat_age is not none else 'none' }}</span>
+    <span class="k">serial (GLG)</span><span class="{{ 'ok' if r.serial_ok else 'bad' }}">{{ 'ok' if r.serial_ok else 'not responding' }}</span>
+    <span class="k">now hearing</span><span>{% set g = r.glg.split(',') %}{{ (g[6] ~ ' › ' ~ g[7]) if g|length > 7 and g[1] else 'scanning' }}</span>
+    <span class="k">audio level (RMS)</span><span>{{ r.audio_rms }}</span>
+    <span class="k">last call</span><span>{{ s.db.last_call_at|ago }}</span>
+    <span class="k">calls (1 h / 24 h)</span><span>{{ s.db.calls_1h }} / {{ s.db.calls_24h }}</span>
+    <span class="k">calls total</span><span>{{ s.db.calls_total }}</span>
+  </div></div>
+
+  {% set d = s.db %}
+  <div class="panel"><h3>Transcription (whisper)</h3><div class="kv">
+    <span class="k">queue</span><span class="{{ 'ok' if d.pending < 5 else 'warn' if d.pending < 50 else 'bad' }}">{{ d.pending }} waiting{% if d.oldest_pending_at %} · oldest {{ d.oldest_pending_at|ago }}{% endif %}</span>
+    <span class="k">lag, last hour</span><span>{% if d.lag_avg is not none %}avg {{ d.lag_avg|dur }} · max {{ d.lag_max|dur }}{% else %}no calls{% endif %}</span>
+    <span class="k">failed</span><span class="{{ 'bad' if d.failed else 'ok' }}">{{ d.failed }}</span>
+    <span class="k">no speech (24 h)</span><span>{{ d.no_speech_24h }}</span>
+  </div>
+  {% for f in d.recent_failures %}<div class="dim" style="font-size:12px;margin-top:4px">#{{ f.id }} {{ f.started_at|hm }} {{ f.channel }}: <span class="bad">{{ f.transcribe_error[:120] }}</span></div>{% endfor %}
+  </div>
+
+  {% set l = s.llm %}
+  <div class="panel"><h3>LLM</h3><div class="kv">
+    <span class="k">Ollama</span><span class="{{ 'ok' if l.ok else 'bad' }}">{% if l.ok %}up · v{{ l.version }} · {{ l.latency_ms }} ms{% else %}down: {{ l.error }}{% endif %}</span>
+    <span class="k">endpoint</span><span>{{ l.url }}</span>
+    <span class="k">model in use</span><span>{{ l.model }}{% if l.ok and not (l.installed|selectattr('name','equalto',l.model)|list) %} <span class="bad">(not installed!)</span>{% endif %}</span>
+    <span class="k">loaded in RAM</span><span>{% for m in l.loaded or [] %}{{ m.name }} ({{ m.size|size }}, unloads {{ m.expires_at[:19].replace('T',' ') }}){% if not loop.last %}<br>{% endif %}{% else %}<span class="dim">none (first call will load it, ~30 s)</span>{% endfor %}</span>
+    <span class="k">installed</span><span>{% for m in l.installed or [] %}{{ m.name }} <span class="dim">{{ m.size|size }}</span>{% if not loop.last %}, {% endif %}{% endfor %}</span>
+  </div></div>
+
+  <div class="panel"><h3>Incidents &amp; alerts</h3><div class="kv">
+    <span class="k">open incidents</span><span>{{ d.incidents_open }}</span>
+    <span class="k">incidents total</span><span>{{ d.incidents_total }}</span>
+    <span class="k">alerts (24 h)</span><span>{{ d.alerts_24h }}</span>
+    <span class="k">last analyzed call</span><span>#{{ d.last_analyzed_id or '–' }} ({{ d.unanalyzed }} newer)</span>
+    <span class="k">phone push</span><span class="{{ 'ok' if push else 'warn' }}">{{ 'configured' if push else 'not configured (HA_TOKEN unset)' }}</span>
+  </div></div>
+
+  {% set st = s.storage %}
+  <div class="panel"><h3>Storage</h3><div class="kv">
+    <span class="k">disk</span><span class="{{ 'bad' if st.disk_free < 2147483648 else 'warn' if st.disk_free / st.disk_total < 0.15 else 'ok' }}">{{ st.disk_free|size }} free of {{ st.disk_total|size }}</span>
+    <span class="k">audio</span><span>{{ st.audio|size }} · {{ st.audio_files }} files · kept {{ st.retention_days }} days</span>
+    <span class="k">database</span><span>{{ st.db|size }}</span>
+    <span class="k">whisper model</span><span>{{ st.models|size }}</span>
+  </div>
+  {% set gb_day = (st.audio / ((s.now - first_call) / 86400)) if first_call and s.now - first_call > 3600 else none %}
+  {% if gb_day %}<div class="dim" style="font-size:12px;margin-top:6px">≈ {{ gb_day|size }}/day of audio → about {{ (gb_day * st.retention_days)|size }} at full retention</div>{% endif %}
+  </div>
+
+  <div class="panel"><h3>Services</h3>
+  {% if s.systemd_ok %}<div class="kv">
+    {% for name, u in s.units.items() %}
+    <span class="k">{{ name.replace('scanner-log-','') }}</span>
+    <span class="{{ 'ok' if u.ActiveState == 'active' or (name.endswith('analyze.service') and u.ActiveState in ('inactive','activating') and u.Result == 'success') else 'warn' if u.ActiveState in ('activating','inactive') else 'bad' }}">
+      {{ u.ActiveState }}/{{ u.SubState }}{% if u.Result and u.Result != 'success' %} · {{ u.Result }}{% endif %}
+      {% if u.NRestarts and u.NRestarts != '0' %} · {{ u.NRestarts }} restarts{% endif %}
+      {% set since = u.ActiveEnterTimestamp[1:]|float if u.ActiveEnterTimestamp.startswith('@') else 0 %}
+      {% if since and u.ActiveState == 'active' %}<span class="dim"> · up {{ since|ago|replace(' ago','') }}</span>{% endif %}
+      {% if u.MemoryCurrent and u.MemoryCurrent.isdigit() %}<span class="dim"> · {{ u.MemoryCurrent|int|size }}</span>{% endif %}
+    </span>{% endfor %}
+  </div>{% else %}<span class="dim">systemctl not available</span>{% endif %}
+  <div class="dim" style="font-size:12px;margin-top:6px">version {{ s.version.package or '?' }}{% if s.version.commit %} · {{ s.version.branch }}@{{ s.version.commit }}{% endif %}</div>
+  </div>
+
+  <div class="panel wide"><h3>Calls per hour, last 24 h</h3>
+    {% set peak = s.db.hourly|map(attribute='n')|max %}
+    <div class="bars">{% for h in s.db.hourly %}<div style="height:{{ (h.n / (peak or 1) * 100)|round }}%" title="{{ h.at|hm }}: {{ h.n }} calls"></div>{% endfor %}</div>
+    <div class="axis"><span>{{ s.db.hourly[0].at|hm }}</span><span>peak {{ peak }}/h</span><span>{{ s.db.hourly[-1].at|hm }}</span></div>
+  </div>
+
+  <div class="panel wide"><h3>Analyzer runs</h3><div class="tablewrap"><table>
+    <tr><th>#</th><th>started</th><th>trigger</th><th>mode</th><th class="n">took</th><th class="n">calls</th><th class="n">new</th><th class="n">updated</th><th class="n">LLM time</th><th>result</th></tr>
+    {% for r in s.runs %}<tr>
+      <td>{{ r.id }}</td><td title="{{ r.started_at|ts }}">{{ r.started_at|ts }}</td>
+      <td>{{ r.trigger or 'timer' }}</td><td>{{ r.mode or 'full' }}</td>
+      <td class="n">{{ r.seconds|dur }}</td><td class="n">{{ r.calls if r.calls is not none else '–' }}</td>
+      <td class="n">{{ r.incidents_new if r.incidents_new is not none else '–' }}</td><td class="n">{{ r.incidents_updated if r.incidents_updated is not none else '–' }}</td>
+      <td class="n">{{ r.llm_seconds|dur }}</td>
+      {% if r.error %}<td class="err">{{ r.error[:300] }}</td>
+      {% elif not r.finished_at %}<td class="{{ 'ok' if loop.first and job.state == 'running' else 'warn' }}">{{ 'running' if loop.first and job.state == 'running' else 'interrupted' }}</td>
+      {% else %}<td class="ok">ok</td>{% endif %}
+    </tr>{% else %}<tr><td colspan="10" class="dim">No runs yet.</td></tr>{% endfor %}
+  </table></div></div>
+
+  <div class="panel wide"><h3>Analyzer log <span class="dim" style="text-transform:none;letter-spacing:0">(last {{ s.log|length }} lines of analyze.log)</span></h3>
+    <pre class="log" id="log">{% for line in s.log %}<span class="{{ 'e' if ' ERROR ' in line or 'Traceback' in line else 'w' if ' WARNING ' in line else 'a' if 'ALERT' in line else '' }}">{{ line }}</span>
+{% else %}<span class="dim">No log yet. It starts with the next analyzer run.</span>{% endfor %}</pre>
+  </div>
+</div>
+{% endblock %}
+{% block script %}
+<script>
+const logEl = document.getElementById('log'); logEl.scrollTop = logEl.scrollHeight;
+let lastState = {{ s.job.state|tojson }};
+const ago = t => { const d = Date.now()/1000 - t; return d < 90 ? `${d.toFixed(0)}s ago` : `${(d/60).toFixed(0)} min ago`; };
+async function poll() {
+  const j = await (await fetch('/api/system/job')).json();
+  if (j.state !== lastState) { location.href = '/system'; return; }  // started or finished: fresh tables + log
+  if (j.state === 'running') {
+    const p = j.progress;
+    document.getElementById('job-phase').textContent = p.phase || 'running';
+    document.getElementById('job-detail').textContent = `run #${p.run} · ${p.mode} · ${p.trigger} · started ${ago(p.started)}`;
+    const m = document.getElementById('job-meter');
+    if (p.chunks) { m.hidden = false; m.firstElementChild.style.width = `${(p.chunk - 1) / p.chunks * 100}%`; }
+  }
+}
+setInterval(() => poll().catch(() => {}), {{ 4000 if s.job.state != 'idle' else 15000 }});
+</script>
+{% endblock %}

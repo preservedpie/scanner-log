@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% block title %}Conversations {{ day }}{% endblock %}
+{% block header %}
+<form class="filters" method="get">
+  <input type="date" name="date" value="{{ day }}">
+  <select name="channel"><option value="">all channels</option>
+    {% for ch in channels %}<option {{ 'selected' if args.get('channel')==ch }}>{{ ch }}</option>{% endfor %}
+  </select>
+  <input name="q" placeholder="find words…" value="{{ args.get('q','') }}">
+  <label class="dim"><input type="checkbox" name="all" value="1" {{ 'checked' if args.get('all') }}> include one-call</label>
+  <button>show</button>
+</form>
+{% endblock %}
+{% block style %}
+  .conv { background:var(--panel); border:1px solid var(--line); border-radius:4px; padding:8px 12px; margin:10px 0 }
+  .conv .hd { display:flex; gap:12px; align-items:baseline; flex-wrap:wrap }
+  .conv .hd b { color:var(--amber) }
+  mark { background:#5a4a1a; color:var(--ink) }
+{% endblock %}
+{% block main %}
+<p class="dim">{{ convs|length }} conversations · calls on the same channel with less than 2 minutes between them are grouped, newest first.</p>
+{% for conv in convs %}
+<div class="conv">
+  <div class="hd">
+    <b>{{ conv.channel }}</b><span class="dim">{{ conv.department }}</span>
+    <span>{{ conv.start|hm }}–{{ conv.end|hm }}</span><span class="dim">{{ conv.calls|length }} calls · {{ '%.0f'|format(conv.seconds) }}s</span>
+    {% for i in conv.incidents %}<a class="chip {{ 'near' if i.near }}" href="/incident/{{ i.id }}">{{ i.title }}</a>{% endfor %}
+    <button class="playall" data-target="c{{ loop.index }}" style="margin-left:auto">▶ play all</button>
+  </div>
+  <div class="tl" id="c{{ loop.index }}">
+  {% for c in conv.calls %}
+    <div class="row">
+      <div class="t">{{ c.started_at|hms }}</div>
+      <div class="text {{ '' if c.transcript else 'empty' }}">{{ (c.transcript or '[no speech]')|hl(args.get('q','')) }}</div>
+      {% if c.audio_path %}<audio controls preload="none" src="/audio/{{ c.audio_path }}"></audio>{% endif %}
+    </div>
+  {% endfor %}
+  </div>
+</div>
+{% else %}
+<p class="dim">No conversations for this day/filter.</p>
+{% endfor %}
+{% endblock %}

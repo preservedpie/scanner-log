@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}All calls{% endblock %}
+{% block header %}
+<form class="filters" method="get">
+  <input name="q" placeholder="search transcripts / channels" value="{{ args.get('q','') }}" size="28">
+  <input type="date" name="date" value="{{ args.get('date','') }}">
+  {% for col in ('system','department','channel') %}
+  <select name="{{ col }}"><option value="">all {{ col }}s</option>
+    {% for o in opts[col] %}<option {{ 'selected' if args.get(col)==o }}>{{ o }}</option>{% endfor %}
+  </select>
+  {% endfor %}
+  <button>filter</button> <a href="/" style="color:var(--dim);align-self:center">clear</a>
+</form>
+{% endblock %}
+{% block style %}
+  .call { display:grid; grid-template-columns: 150px 1fr; gap:4px 16px; padding:10px 0; border-bottom:1px solid var(--line) }
+  .call.new { animation: flash 2s }
+  @keyframes flash { from { background:#2b3320 } to { background:transparent } }
+  .when { color:var(--dim) } .when .dur { display:block; font-size:12px }
+  .tags { color:var(--amber) } .tags .sys { color:var(--dim) } .tags .id { color:var(--dim); font-size:12px }
+  .call .text, .call audio, .call .inc { grid-column:2 }
+  @media (max-width:640px) { .call { grid-template-columns:1fr } .call .text, .call audio, .call .inc { grid-column:1 } }
+{% endblock %}
+{% block main %}
+<div id="calls">
+{% for c in calls %}
+  <div class="call" data-id="{{ c.id }}">
+    <div class="when">{{ c.started_at|ts }}<span class="dur">{{ '%.1f'|format(c.duration) }}s</span></div>
+    <div class="tags"><span class="sys">{{ c.system }} ›</span> {{ c.department }} › <b>{{ c.channel }}</b> <span class="id">{{ c.freq_tgid }} {{ c.modulation }}</span></div>
+    {% if c.transcribed_at is none %}<div class="text pending">transcribing…</div>
+    {% elif c.transcript %}<div class="text">{{ c.transcript }}</div>
+    {% else %}<div class="text empty">[no speech]</div>{% endif %}
+    {% if c.incident_id %}<div class="inc"><a class="chip {{ 'near' if c.incident_near }}" href="/incident/{{ c.incident_id }}">{{ c.incident_title }}</a></div>{% endif %}
+    {% if c.audio_path %}<audio controls preload="none" src="/audio/{{ c.audio_path }}"></audio>{% endif %}
+  </div>
+{% else %}
+  <p class="dim">No calls logged yet.</p>
+{% endfor %}
+</div>
+{% if calls|length == page %}
+<button style="display:block;margin:20px auto" onclick="location.search=new URLSearchParams({...Object.fromEntries(new URLSearchParams(location.search)), before: {{ calls[-1].id }}})">older →</button>
+{% endif %}
+{% endblock %}
+{% block script %}
+<script>
+const filtered = location.search.length > 1;
+const fmt = t => new Date(t*1000).toLocaleString('en-US',{weekday:'short',month:'short',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).replace(',','');
+const txt = c => c.transcribed_at == null ? '<div class="text pending">transcribing…</div>'
+    : c.transcript ? `<div class="text">${esc(c.transcript)}</div>` : '<div class="text empty">[no speech]</div>';
+function row(c) {
+  const audio = c.audio_path ? `<audio controls preload="none" src="/audio/${encodeURI(c.audio_path)}"></audio>` : '';
+  return `<div class="call new" data-id="${c.id}"><div class="when">${fmt(c.started_at)}<span class="dur">${c.duration.toFixed(1)}s</span></div>
+    <div class="tags"><span class="sys">${esc(c.system)} ›</span> ${esc(c.department)} › <b>${esc(c.channel)}</b> <span class="id">${esc(c.freq_tgid)} ${esc(c.modulation)}</span></div>${txt(c)}${audio}</div>`;
+}
+async function tick() {
+  const box = document.getElementById('calls');
+  for (const el of box.querySelectorAll('.text.pending')) {
+    const id = +el.parentElement.dataset.id;
+    const [c] = await (await fetch(`/api/calls?after=${id-1}&before=${id+1}`)).json();
+    if (c && c.transcribed_at != null) el.outerHTML = txt(c);
+  }
+  if (!filtered) {
+    const top = box.querySelector('.call')?.dataset.id || 0;
+    const fresh = await (await fetch(`/api/calls?after=${top}`)).json();
+    if (fresh.length) { box.querySelector('p')?.remove(); box.insertAdjacentHTML('afterbegin', fresh.map(row).join('')); }
+  }
+}
+setInterval(() => tick().catch(() => {}), 4000);
+</script>
+{% endblock %}

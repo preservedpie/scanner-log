@@ -1,0 +1,11 @@
+[Unit]
+Description=Start the scanner-log analyzer when the web UI requests a run
+
+[Path]
+# The web UI (System page) writes this file; the analyzer deletes it when it starts.
+# If a run is already going, systemd starts the next one as soon as it finishes.
+PathExists=/var/lib/scanner-log/analyze.request
+Unit=scanner-log-analyze.service
+
+[Install]
+WantedBy=paths.target

@@ -1,0 +1,24 @@
+[project]
+name = "scanner-log"
+version = "0.4.0"
+description = "Log, record and transcribe what a Uniden BCD436HP scanner hears"
+requires-python = ">=3.11"
+dependencies = ["pyserial", "numpy", "faster-whisper", "flask", "waitress"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+scanner-log-recorder = "scanner_log.recorder:main"
+scanner-log-web = "scanner_log.web:main"
+scanner-log-analyze = "scanner_log.analyze:main"
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["scanner_log*"]
+
+[tool.setuptools.package-data]
+scanner_log = ["templates/*.html"]

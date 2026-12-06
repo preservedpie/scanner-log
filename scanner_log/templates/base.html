@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}{{ site_name }}{% endblock %} · {{ site_name }}</title>
+<style>
+  :root { --bg:#11140f; --panel:#1a1f17; --panel2:#20271c; --ink:#d9e4cf; --dim:#7f8c74; --amber:#f0b44c;
+          --green:#8fd46a; --red:#ff6b5a; --orange:#ff9a3d; --line:#2a3224; }
+  * { box-sizing:border-box }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.45 ui-monospace,"JetBrains Mono",Menlo,monospace }
+  a { color:var(--amber) }
+  header { position:sticky; top:0; z-index:2; background:var(--panel); border-bottom:1px solid var(--line); padding:10px 16px }
+  .bar { display:flex; gap:16px; align-items:center; flex-wrap:wrap }
+  h1 { font-size:15px; margin:0; color:var(--amber); letter-spacing:.08em; text-transform:uppercase }
+  nav a { color:var(--dim); text-decoration:none; margin-right:14px; padding-bottom:2px }
+  nav a.on { color:var(--ink); border-bottom:2px solid var(--amber) }
+  #live { color:var(--dim); margin-left:auto } #live b { color:var(--green) }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#555; margin-right:6px }
+  .dot.on { background:var(--green); box-shadow:0 0 6px var(--green) }
+  form.filters { display:flex; gap:8px; flex-wrap:wrap; margin-top:8px }
+  input, select, button { background:var(--bg); color:var(--ink); border:1px solid var(--line); padding:5px 8px; font:inherit; border-radius:3px }
+  button { cursor:pointer; color:var(--amber) }
+  main { padding:8px 16px 60px; max-width:1100px }
+  .flash { background:#1f2a18; border:1px solid var(--green); padding:8px 12px; margin:12px 0; border-radius:3px }
+  h2 { font-size:13px; color:var(--dim); text-transform:uppercase; letter-spacing:.1em; margin:26px 0 8px; border-bottom:1px solid var(--line); padding-bottom:4px }
+  .text { font-family: system-ui, sans-serif; font-size:15px }
+  .text.pending { color:var(--dim); font-style:italic } .text.empty { color:var(--dim) }
+  audio { height:28px; width:min(420px,100%) }
+  .badge { display:inline-block; min-width:20px; text-align:center; border-radius:3px; padding:0 5px; font-weight:bold; color:#111 }
+  .i5 { background:var(--red) } .i4 { background:var(--orange) } .i3 { background:var(--amber) } .i2, .i1 { background:#59634f }
+  .chip { display:inline-block; border:1px solid var(--line); border-radius:10px; padding:0 8px; font-size:12px; color:var(--dim); margin:2px 4px 0 0 }
+  .chip.near { border-color:var(--green); color:var(--green) }
+  .chip.map { cursor:pointer; color:var(--ink) } .chip.map:hover { border-color:var(--ink) }
+  .dim { color:var(--dim) }
+  /* timeline rows: used by incident + conversation views */
+  .tl { border-left:2px solid var(--line); margin:8px 0 8px 6px; padding-left:14px }
+  .tl .row { display:grid; grid-template-columns:72px 1fr; gap:2px 12px; padding:5px 0 }
+  .tl .row .t { color:var(--dim) } .tl .row .ch { color:var(--amber); font-size:12px }
+  .tl .row audio { grid-column:2 }
+  .tl .row.playing { background:#2b3320; }
+  @media (max-width:640px) { .tl .row { grid-template-columns:1fr } .tl .row audio { grid-column:1 } }
+  {% block style %}{% endblock %}
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <h1>{{ site_name }}</h1>
+    <nav>
+      <a href="/today" class="{{ 'on' if nav=='today' }}">Today</a>
+      <a href="/conversations" class="{{ 'on' if nav=='conv' }}">Conversations</a>
+      <a href="/" class="{{ 'on' if nav=='calls' }}">All calls</a>
+      <a href="/system" class="{{ 'on' if nav=='system' }}">System</a>
+    </nav>
+    <span id="live"><span class="dot"></span>…</span>
+  </div>
+  {% block header %}{% endblock %}
+</header>
+<main id="main">
+{% block main %}{% endblock %}
+</main>
+<script>
+const esc = s => (s ?? '').toString().replace(/[&<>"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[ch]));
+async function status() {
+  try {
+    const s = await (await fetch('/api/status')).json();
+    const g = (s.glg || '').split(',');
+    const rx = g[1] ? `<b>RX</b> ${esc(g[6])} › ${esc(g[7])}` : 'scanning';
+    document.getElementById('live').innerHTML =
+      `<span class="dot ${s.recorder_alive && s.serial_ok == '1' ? 'on' : ''}"></span>${rx} · ${s.calls_today} calls today`;
+  } catch (e) { document.getElementById('live').textContent = 'offline'; }
+}
+status(); setInterval(status, 5000);
+
+// Map chips live inside incident cards (which are links themselves), so they open via JS.
+const openMap = e => {
+  const m = e.target.closest('[data-map]'); if (!m) return;
+  if (e.type === 'keydown' && e.key !== 'Enter') return;
+  e.preventDefault(); e.stopPropagation();
+  window.open(m.dataset.map, '_blank', 'noopener');
+};
+document.addEventListener('click', openMap, true);
+document.addEventListener('keydown', openMap, true);
+
+// "play all": play every <audio> inside the target in order, highlighting the current row.
+document.addEventListener('click', e => {
+  const b = e.target.closest('button.playall'); if (!b) return;
+  const box = document.getElementById(b.dataset.target);
+  const list = [...box.querySelectorAll('audio')];
+  document.querySelectorAll('audio').forEach(a => a.pause());
+  if (b.dataset.playing) { delete b.dataset.playing; b.textContent = '▶ play all'; return; }
+  b.dataset.playing = 1; b.textContent = '■ stop';
+  let i = 0;
+  const next = () => {
+    box.querySelectorAll('.row.playing').forEach(r => r.classList.remove('playing'));
+    if (!b.dataset.playing || i >= list.length) { delete b.dataset.playing; b.textContent = '▶ play all'; return; }
+    const a = list[i++]; const row = a.closest('.row'); row && row.classList.add('playing');
+    row && row.scrollIntoView({block:'nearest', behavior:'smooth'});
+    a.onended = next; a.play().catch(next);
+  };
+  next();
+});
+</script>
+{% block script %}{% endblock %}
+</body>
+</html>

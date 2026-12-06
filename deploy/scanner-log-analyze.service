@@ -1,0 +1,11 @@
+[Unit]
+Description=scanner-log hourly analyzer (incidents, alerts, daily digest via local LLM)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=scanner
+EnvironmentFile=-/etc/scanner-log.env
+ExecStart=/opt/scanner-log/.venv/bin/scanner-log-analyze
+TimeoutStartSec=55min
+Nice=10
