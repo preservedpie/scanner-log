@@ -1,0 +1,47 @@
+{% extends "base.html" %}
+{% block title %}Paging tones{% endblock %}
+{% block style %}
+  .intro { max-width:760px } .intro p { margin:6px 0 }
+  .pair { display:grid; grid-template-columns:190px 1fr; gap:4px 16px; padding:10px 0; border-bottom:1px solid var(--line) }
+  .pair .f { color:var(--amber); font-weight:bold } .pair .f small { display:block; color:var(--dim); font-weight:normal }
+  .pair.named .f { color:var(--green) }
+  .pair form { display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:4px }
+  .pair .sample { font-family:system-ui,sans-serif }
+  .near-tag { color:var(--green); font-size:12px; margin-left:6px }
+  @media (max-width:640px) { .pair { grid-template-columns:1fr } }
+{% endblock %}
+{% block main %}
+{% if msg %}<div class="flash">{{ msg }}</div>{% endif %}
+<div class="intro">
+  <p>Fire/EMS paging tone pairs found in the last 30 days ({{ checked }} calls checked). A page is a steady
+     tone A followed by tone B; each agency has its own pair. Found in code from the audio, so it works even
+     when Whisper hears nothing.</p>
+  <p class="dim">Name a pair after the agency it pages. Tick <b>near home</b> for the agencies that cover you:
+     a page for those is a real-time alert (phone push when Home Assistant is set up). The suggestion is
+     the most common first words spoken after the tones.</p>
+</div>
+{% for g in groups %}
+<div class="pair {{ 'named' if g.named }}">
+  <div class="f">{{ fmt((g.a, g.b)) }}
+    <small>{{ g.n }}× in 30 days · {{ g.n7 }}× this week</small>
+    <small>last {{ g.last.started_at|ts }}</small>
+  </div>
+  <div>
+    {% if g.named %}<b>{{ g.named.name }}</b>{% if g.named.near %}<span class="near-tag">● near home: real-time alert</span>{% endif %}{% endif %}
+    {% if g.suggest %}<div class="dim">heard after it: {% for w, n in g.suggest %}<b>{{ w }}</b> ({{ n }}){{ ', ' if not loop.last }}{% endfor %}</div>{% endif %}
+    <div class="dim" style="font-size:12px">{{ g.channels|join(', ') }}</div>
+    {% if g.sample.transcript %}<div class="sample">“{{ g.sample.transcript[:180] }}{{ '…' if g.sample.transcript|length > 180 }}”</div>{% endif %}
+    {% if g.sample.audio_path %}<audio controls preload="none" src="/audio/{{ g.sample.audio_path }}"></audio>{% endif %}
+    <form method="post" action="/tones/name">
+      <input type="hidden" name="a" value="{{ g.a }}"><input type="hidden" name="b" value="{{ g.b }}">
+      <input name="name" size="26" placeholder="agency, e.g. {{ g.suggest[0][0] if g.suggest else 'Fire Dept' }}" value="{{ g.named.name if g.named else '' }}">
+      <label><input type="checkbox" name="near" {{ 'checked' if g.named and g.named.near }}> near home</label>
+      <button>save</button>
+    </form>
+  </div>
+</div>
+{% else %}
+<p class="dim">No paging tones found yet. New calls are checked as they come in; older ones with
+  <code>python -m scanner_log.tones 30</code>.</p>
+{% endfor %}
+{% endblock %}

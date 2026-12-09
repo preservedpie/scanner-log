@@ -1,6 +1,6 @@
 [project]
 name = "scanner-log"
-version = "0.4.0"
+version = "0.5.0"
 description = "Log, record and transcribe what a Uniden BCD436HP scanner hears"
 requires-python = ">=3.11"
 dependencies = ["pyserial", "numpy", "faster-whisper", "flask", "waitress"]

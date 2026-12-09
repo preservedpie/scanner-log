@@ -1,0 +1,76 @@
+{% extends "base.html" %}
+{% block title %}Channels{% endblock %}
+{% block style %}
+  .intro { max-width:760px } .intro p { margin:6px 0 }
+  table { border-collapse:collapse; width:100% }
+  td, th { padding:5px 8px; border-bottom:1px solid var(--line); text-align:left; vertical-align:middle }
+  th { color:var(--dim); font-weight:normal; font-size:12px }
+  tr.dept td { background:var(--panel); border-top:1px solid var(--line) }
+  tr.dept td.name { color:var(--amber); font-weight:bold }
+  tr.chan td.name { padding-left:26px }
+  td.num { text-align:right; white-space:nowrap }
+  .bar { display:inline-block; height:6px; background:var(--amber); opacity:.6; vertical-align:middle; margin-left:6px }
+  form.mode { display:inline-flex; gap:2px }
+  form.mode button { padding:2px 8px; color:var(--dim) }
+  form.mode button.on { color:#111; border-color:transparent }
+  form.mode button.on.normal { background:var(--green) } form.mode button.on.log { background:var(--amber) }
+  form.mode button.on.avoid { background:var(--red) }
+  .inherit { color:var(--dim); font-size:12px }
+  tr.off td.name, tr.off td.num { opacity:.45 }
+  .sync { font-size:12px } .sync.ok { color:var(--green) } .sync.wait { color:var(--orange) }
+  @media (max-width:700px) { td.hide, th.hide { display:none } }
+{% endblock %}
+{% block main %}
+{% if msg %}<div class="flash">{{ msg }}</div>{% endif %}
+<div class="intro">
+  <p>Everything heard in the last 7 days, busiest first. Per department or per channel:</p>
+  <p><b style="color:var(--green)">normal</b> record, transcribe and analyze ·
+     <b style="color:var(--amber)">log</b> keep the audio only (no Whisper, no LLM, not in the digest) ·
+     <b style="color:var(--red)">avoid</b> the scanner itself skips it, so it never blocks a channel you care about.</p>
+  <p class="dim">Avoids are pushed to the scanner over serial within 30 s and saved on it; set the channel back to
+     normal to undo. The scanner's index for a department is learned the first time it's heard after this
+     feature went in, so an avoid on a department not heard since then waits until it is.</p>
+</div>
+<table>
+  <tr><th>department / channel</th><th class="num">calls 7d</th><th class="num hide">no speech</th><th class="hide">last heard</th><th>mode</th></tr>
+{% for d in depts %}
+  <tr class="dept {{ 'off' if d.rule != 'normal' }}" id="d-{{ d.name }}">
+    <td class="name">{{ d.name }}{% if d.systems %} <span class="dim" style="font-weight:normal">· {{ d.systems|join(', ') }}</span>{% endif %}</td>
+    <td class="num">{{ d.n7 }}<span class="bar" style="width:{{ (80 * d.n7 / total)|round(0, 'ceil')|int }}px"></span></td>
+    <td class="num hide"></td>
+    <td class="hide dim">{{ d.last|ts if d.last }}</td>
+    <td>
+      <form class="mode" method="post" action="/channels/rule">
+        <input type="hidden" name="department" value="{{ d.name }}">
+        {% for m in modes %}<button name="mode" value="{{ m }}" class="{{ m }} {{ 'on' if d.rule == m }}">{{ m }}</button>{% endfor %}
+      </form>
+      {% if d.rule == 'avoid' %}
+        {% if d.on_scanner %}<span class="sync ok">✓ avoided on scanner</span>
+        {% elif d.indexed %}<span class="sync wait">sending…</span>
+        {% else %}<span class="sync wait">waits until heard once</span>{% endif %}
+      {% endif %}
+    </td>
+  </tr>
+  {% for c in d.channels %}
+  <tr class="chan {{ 'off' if c.mode != 'normal' }}">
+    <td class="name">{{ c.channel }} <span class="dim" style="font-size:12px">{{ c.freq_tgid or '' }}</span></td>
+    <td class="num">{{ c.n7 }}</td>
+    <td class="num hide dim">{{ c.empty7 or '' }}</td>
+    <td class="hide dim">{{ c.last|ts if c.last }}</td>
+    <td>
+      <form class="mode" method="post" action="/channels/rule">
+        <input type="hidden" name="department" value="{{ c.department }}"><input type="hidden" name="channel" value="{{ c.channel }}">
+        {% for m in modes %}<button name="mode" value="{{ m }}" class="{{ m }} {{ 'on' if c.mode == m }}">{{ m }}</button>{% endfor %}
+      </form>
+      {% if not c.rule and d.rule != 'normal' %}<span class="inherit">(department)</span>{% endif %}
+      {% if c.rule == 'avoid' %}
+        {% if c.on_scanner %}<span class="sync ok">✓ on scanner</span>{% elif c.indexed %}<span class="sync wait">sending…</span>{% else %}<span class="sync wait">waits until heard once</span>{% endif %}
+      {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+{% else %}
+  <tr><td colspan="5" class="dim">Nothing heard in the last 7 days.</td></tr>
+{% endfor %}
+</table>
+{% endblock %}

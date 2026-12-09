@@ -27,7 +27,9 @@
   <div class="call" data-id="{{ c.id }}">
     <div class="when">{{ c.started_at|ts }}<span class="dur">{{ '%.1f'|format(c.duration) }}s</span></div>
     <div class="tags"><span class="sys">{{ c.system }} ›</span> {{ c.department }} › <b>{{ c.channel }}</b> <span class="id">{{ c.freq_tgid }} {{ c.modulation }}</span></div>
-    {% if c.transcribed_at is none %}<div class="text pending">transcribing…</div>
+    {% if c.tones %}<div class="inc">{% for t in c.tones %}<a class="chip" href="/tones">🔔 {{ t }}</a>{% endfor %}</div>{% endif %}
+    {% if c.mode == 'log' %}<div class="text empty">[logged only, not transcribed: <a href="/channels#d-{{ c.department }}">channel setting</a>]</div>
+    {% elif c.transcribed_at is none %}<div class="text pending">transcribing…</div>
     {% elif c.transcript %}<div class="text">{{ c.transcript }}</div>
     {% else %}<div class="text empty">[no speech]</div>{% endif %}
     {% if c.incident_id %}<div class="inc"><a class="chip {{ 'near' if c.incident_near }}" href="/incident/{{ c.incident_id }}">{{ c.incident_title }}</a></div>{% endif %}
@@ -45,12 +47,14 @@
 <script>
 const filtered = location.search.length > 1;
 const fmt = t => new Date(t*1000).toLocaleString('en-US',{weekday:'short',month:'short',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).replace(',','');
-const txt = c => c.transcribed_at == null ? '<div class="text pending">transcribing…</div>'
+const txt = c => c.mode == 'log' ? '<div class="text empty">[logged only, not transcribed]</div>'
+    : c.transcribed_at == null ? '<div class="text pending">transcribing…</div>'
     : c.transcript ? `<div class="text">${esc(c.transcript)}</div>` : '<div class="text empty">[no speech]</div>';
 function row(c) {
+  const chips = (c.tones || []).length ? `<div class="inc">${c.tones.map(t => `<a class="chip" href="/tones">🔔 ${esc(t)}</a>`).join('')}</div>` : '';
   const audio = c.audio_path ? `<audio controls preload="none" src="/audio/${encodeURI(c.audio_path)}"></audio>` : '';
   return `<div class="call new" data-id="${c.id}"><div class="when">${fmt(c.started_at)}<span class="dur">${c.duration.toFixed(1)}s</span></div>
-    <div class="tags"><span class="sys">${esc(c.system)} ›</span> ${esc(c.department)} › <b>${esc(c.channel)}</b> <span class="id">${esc(c.freq_tgid)} ${esc(c.modulation)}</span></div>${txt(c)}${audio}</div>`;
+    <div class="tags"><span class="sys">${esc(c.system)} ›</span> ${esc(c.department)} › <b>${esc(c.channel)}</b> <span class="id">${esc(c.freq_tgid)} ${esc(c.modulation)}</span></div>${chips}${txt(c)}${audio}</div>`;
 }
 async function tick() {
   const box = document.getElementById('calls');

@@ -1,9 +1,13 @@
 """scanner-log recorder: capture scanner audio, tag it with GLG metadata, save calls, transcribe.
 
 Threads:
-  serial  - polls GLG every POLL_INTERVAL and keeps the latest Reception
-  audio   - reads raw PCM from arecord, feeds the segmenter, writes finished calls
-  whisper - transcribes saved calls (also picks up any backlog after a restart)
+  serial  - polls GLG every POLL_INTERVAL and keeps the latest Reception; learns the scanner's
+            database indexes for new channels (GSI) and keeps its avoids in line with the
+            channel rules (channels.py)
+  audio   - reads raw PCM from arecord, feeds the segmenter, writes finished calls; calls on
+            `log`/`avoid` channels are saved but not queued for Whisper
+  whisper - finds paging tones (tones.py), transcribes saved calls (also picks up any backlog
+            after a restart), then checks for a real-time alert (realtime.py)
 """
 from __future__ import annotations
 
@@ -21,9 +25,11 @@ from pathlib import Path
 import numpy as np
 import serial
 
+from . import channels, realtime, tones
 from .db import connect
 from .glg import Reception, parse_glg
 from .segmenter import Call, CallSegmenter
+from .uniden import Scanner
 
 log = logging.getLogger("scanner-log")
 
@@ -49,25 +55,42 @@ CHUNK_SECONDS = 0.1
 
 
 class SerialPoller(threading.Thread):
-    def __init__(self, port: str, interval: float):
+    SYNC_EVERY = 30.0       # s between avoid reconciliations
+    RETRY_LEARN = 60.0      # s before asking GSI about the same unknown channel again
+
+    def __init__(self, port: str, interval: float, db_path: Path):
         super().__init__(name="serial", daemon=True)
-        self.port, self.interval = port, interval
+        self.port, self.interval, self.db_path = port, interval, db_path
         self.latest: Reception | None = None
         self.healthy = False
         self.raw = ""
 
     def run(self) -> None:
+        conn = connect(self.db_path)
+        known = {(r[0], r[1]) for r in conn.execute("SELECT department, channel FROM channels WHERE dept_index IS NOT NULL")}
+        tried: dict[tuple[str, str], float] = {}
+        last_sync = 0.0
         while True:
             try:
-                with serial.Serial(self.port, 115200, timeout=0.5) as s:
+                with serial.Serial(self.port, 115200, timeout=0.5) as port:
+                    sc = Scanner(port)
                     log.info("serial open on %s", self.port)
                     while True:
-                        s.write(b"GLG\r")
-                        line = s.read_until(b"\r").decode("latin-1")
+                        line = sc.cmd("GLG")
                         if line.startswith("GLG"):
-                            self.raw = line.strip()
-                            self.latest = parse_glg(line)
+                            self.raw = line
+                            self.latest = rx = parse_glg(line)
                             self.healthy = True
+                            key = (rx.department, rx.channel) if rx and rx.active else None
+                            if key and key not in known and time.time() - tried.get(key, 0) > self.RETRY_LEARN:
+                                tried[key] = time.time()
+                                if channels.learn(conn, rx, sc.gsi()):
+                                    known.add(key)
+                                    log.info("learned scanner indexes for %s › %s", *key)
+                        if time.time() - last_sync > self.SYNC_EVERY:
+                            last_sync = time.time()
+                            for msg in channels.sync(conn, sc):
+                                log.info("scanner avoid: %s", msg)
                         time.sleep(self.interval)
             except (serial.SerialException, OSError) as e:
                 self.healthy = False
@@ -84,7 +107,7 @@ def to_mono_16k(raw: bytes) -> np.ndarray:
     return mono[:n].reshape(-1, 3).mean(axis=1).astype(np.int16)
 
 
-def save_call(conn, call: Call, data_dir: Path) -> tuple[int, Path]:
+def save_call(conn, call: Call, data_dir: Path, mode: str = "normal") -> tuple[int, Path]:
     ts = datetime.fromtimestamp(call.started_at)
     rel = Path(ts.strftime("%Y/%m/%d")) / f"{ts.strftime('%H%M%S')}_{call.meta.freq_tgid.replace('/', '-')}.mp3"
     path = data_dir / "audio" / rel
@@ -96,11 +119,13 @@ def save_call(conn, call: Call, data_dir: Path) -> tuple[int, Path]:
         input=audio.tobytes(), check=True,
     )
     m = call.meta
+    logged_only = mode != "normal"   # 'log', or 'avoid' that slipped through before the scanner knew
     cur = conn.execute(
         "INSERT INTO calls (started_at, duration, freq_tgid, modulation, system, department, channel,"
-        " sys_tag, chan_tag, nac, audio_path) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        " sys_tag, chan_tag, nac, audio_path, mode, transcribed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (call.started_at, len(audio) / OUT_RATE, m.freq_tgid, m.modulation, m.system, m.department,
-         m.channel, m.sys_tag, m.chan_tag, m.nac, str(rel)),
+         m.channel, m.sys_tag, m.chan_tag, m.nac, str(rel), "log" if logged_only else None,
+         time.time() if logged_only else None),
     )
     conn.commit()
     return cur.lastrowid, path
@@ -144,8 +169,14 @@ class Transcriber(threading.Thread):
                 continue
             t0 = time.time()
             try:
+                audio = load_audio(self.data_dir / "audio" / row["audio_path"])
+                try:
+                    if found := tones.record(conn, cid, audio):
+                        log.info("call %d tones: %s", cid, ", ".join(tones.fmt_pair(p) for p in found))
+                except Exception:
+                    log.exception("tone detection failed for call %d", cid)
                 segs, _ = model.transcribe(
-                    load_audio(self.data_dir / "audio" / row["audio_path"]), language="en", beam_size=5,
+                    audio, language="en", beam_size=5,
                     vad_filter=True, condition_on_previous_text=False,
                     initial_prompt=CFG["WHISPER_PROMPT"],
                 )
@@ -154,6 +185,11 @@ class Transcriber(threading.Thread):
                 conn.execute("UPDATE calls SET transcript=?, transcribed_at=?, transcribe_error=NULL"
                              " WHERE id=?", (text, time.time(), cid))
                 log.info("call %d transcribed in %.1fs: %s", cid, time.time() - t0, text[:120])
+                conn.commit()
+                try:
+                    realtime.check(conn, cid)
+                except Exception:
+                    log.exception("real-time alert check failed for call %d", cid)
             except Exception as e:  # keep going; mark so we don't loop on a bad file
                 log.exception("transcribe failed for call %d", cid)
                 conn.execute("UPDATE calls SET transcribed_at=?, transcribe_error=? WHERE id=?",
@@ -192,7 +228,7 @@ def main() -> None:
     db_path = data_dir / "calls.db"
     conn = connect(db_path)
 
-    poller = SerialPoller(CFG["SERIAL_PORT"], CFG["POLL_INTERVAL"])
+    poller = SerialPoller(CFG["SERIAL_PORT"], CFG["POLL_INTERVAL"], db_path)
     poller.start()
     tx = Transcriber(db_path, data_dir)
     tx.start()
@@ -201,7 +237,8 @@ def main() -> None:
     chunk_bytes = int(IN_RATE * CHUNK_SECONDS) * IN_CH * 2
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
-    last_status = last_prune = 0.0
+    last_status = last_prune = last_rules = 0.0
+    rules: dict = {}
     while True:
         proc = subprocess.Popen(
             ["arecord", "-q", "-D", CFG["AUDIO_DEVICE"], "-f", "S16_LE", "-r", str(IN_RATE),
@@ -214,11 +251,16 @@ def main() -> None:
                     break
                 now = time.time()
                 chunk = to_mono_16k(raw)
+                if now - last_rules > 15:
+                    rules, last_rules = channels.load_rules(conn), now
                 for call in seg.feed(chunk, poller.latest, now):
-                    cid, path = save_call(conn, call, data_dir)
-                    log.info("call %d %.1fs %s | %s | %s | %s", cid, len(call.audio()) / OUT_RATE,
-                             call.meta.freq_tgid, call.meta.system, call.meta.department, call.meta.channel)
-                    tx.q.put(cid)
+                    mode = channels.mode_for(rules, call.meta.department, call.meta.channel)
+                    cid, path = save_call(conn, call, data_dir, mode)
+                    log.info("call %d %.1fs %s | %s | %s | %s%s", cid, len(call.audio()) / OUT_RATE,
+                             call.meta.freq_tgid, call.meta.system, call.meta.department, call.meta.channel,
+                             "" if mode == "normal" else f" [{mode}: not transcribed]")
+                    if mode == "normal":
+                        tx.q.put(cid)
                 if now - last_status > 2:
                     rms = float(np.sqrt(np.mean(chunk.astype(np.float64) ** 2))) if len(chunk) else 0.0
                     set_status(conn, glg=poller.raw, serial_ok=int(poller.healthy), audio_rms=round(rms, 1),

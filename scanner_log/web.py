@@ -11,7 +11,8 @@ from pathlib import Path
 from flask import Flask, abort, jsonify, redirect, render_template, request, send_from_directory
 from markupsafe import Markup, escape
 
-from . import config, conversations, geo, system
+from . import channels as chan
+from . import config, conversations, geo, realtime, system, tones
 from .db import connect
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/var/lib/scanner-log"))
@@ -95,7 +96,16 @@ def query_calls(args, after_id: int | None = None):
            "LEFT JOIN incident_calls ic ON ic.call_id = c.id LEFT JOIN incidents i ON i.id = ic.incident_id")
     sql += (" WHERE " + " AND ".join(where) if where else "") + " GROUP BY c.id ORDER BY c.id DESC LIMIT ?"
     params.append(PAGE)
-    return [dict(r) for r in db().execute(sql, params)]
+    calls = [dict(r) for r in db().execute(sql, params)]
+    if calls:
+        names = tones.load_names(db())
+        ids = [c["id"] for c in calls]
+        found: dict[int, list[str]] = {}
+        for r in db().execute(f"SELECT call_id, a, b FROM call_tones WHERE call_id IN ({','.join('?' * len(ids))})", ids):
+            found.setdefault(r["call_id"], []).append(tones.name_for((r["a"], r["b"]), names) or tones.fmt_pair((r["a"], r["b"])))
+        for c in calls:
+            c["tones"] = found.get(c["id"], [])
+    return calls
 
 
 @app.route("/")
@@ -143,7 +153,7 @@ def today():
         near=[i for i in incs if i["near"]],
         notable=[i for i in incs if not i["near"] and i["interest"] >= 3],
         routine=[i for i in incs if not i["near"] and i["interest"] < 3],
-        alerts=[dict(r) for r in db().execute(
+        alerts=[dict(r, call_id=realtime.call_id_of(r["external_id"])) for r in db().execute(
             "SELECT * FROM alerts WHERE created_at>=? AND created_at<? ORDER BY created_at DESC", (lo, hi))],
         weather=[dict(r) for r in db().execute(
             "SELECT * FROM external_events WHERE source='nws' AND COALESCE(ends_at, 1e12) >= ? "
@@ -261,6 +271,116 @@ def system_analyze():
 def system_retry():
     n = system.retry_failed_transcripts(db())
     return redirect(f"/system?msg={n} failed transcription(s) queued for retry. Whisper picks them up within a minute.")
+
+
+# ------------------------------------------------------------------ channels: filter what's recorded / scanned
+
+@app.route("/channels")
+def channels_view():
+    since = time.time() - 7 * 86400
+    rows = [dict(r) for r in db().execute(
+        "SELECT c.department, c.channel, COUNT(*) AS n7, MAX(c.started_at) AS last, "
+        "SUM(COALESCE(TRIM(c.transcript),'')='' AND c.mode IS NULL) AS empty7, "
+        "k.system_name, k.dept_index, k.chan_kind, k.chan_index "
+        "FROM calls c LEFT JOIN channels k ON k.department=c.department AND k.channel=c.channel "
+        "WHERE c.started_at >= ? GROUP BY c.department, c.channel", (since,))]
+    seen = {(r["department"], r["channel"]) for r in rows}
+    # channels heard before but not in the last 7 days (e.g. avoided ones) still need a row
+    for r in db().execute("SELECT department, channel, system_name, dept_index, chan_kind, chan_index, last_seen "
+                          "FROM channels"):
+        if (r["department"], r["channel"]) not in seen:
+            rows.append(dict(r, n7=0, empty7=0, last=r["last_seen"]))
+    rules = chan.load_rules(db())
+    applied = {(r["kind"], r["idx"]) for r in db().execute("SELECT kind, idx FROM scanner_avoids")}
+    depts: dict[str, dict] = {}
+    for r in rows:
+        d = depts.setdefault(r["department"], {"name": r["department"], "systems": set(), "n7": 0, "last": 0,
+                                               "channels": [], "rule": rules.get((r["department"], ""), "normal"),
+                                               "dept_indexes": set()})
+        d["n7"] += r["n7"]
+        d["last"] = max(d["last"], r["last"] or 0)
+        if r["system_name"]:
+            d["systems"].add(r["system_name"])
+        if r["dept_index"]:
+            d["dept_indexes"].add(r["dept_index"])
+        r["rule"] = rules.get((r["department"], r["channel"]))
+        r["mode"] = chan.mode_for(rules, r["department"], r["channel"])
+        r["on_scanner"] = bool(r["chan_index"] and (r["chan_kind"], r["chan_index"]) in applied) or \
+            bool(r["dept_index"] and ("DEPT", r["dept_index"]) in applied)
+        r["indexed"] = bool(r["dept_index"])
+        d["channels"].append(r)
+    for d in depts.values():
+        d["channels"].sort(key=lambda r: -r["n7"])
+        d["on_scanner"] = bool(d["dept_indexes"]) and all(("DEPT", i) in applied for i in d["dept_indexes"])
+        d["indexed"] = bool(d["dept_indexes"])
+    total = sum(d["n7"] for d in depts.values()) or 1
+    return render_template("channels.html", nav="channels", depts=sorted(depts.values(), key=lambda d: -d["n7"]),
+                           total=total, modes=chan.MODES, msg=request.args.get("msg"))
+
+
+@app.post("/channels/rule")
+def channels_rule():
+    dept, ch, mode = request.form["department"], request.form.get("channel", ""), request.form["mode"]
+    if mode not in chan.MODES:
+        abort(400)
+    chan.set_rule(db(), dept, ch, mode)
+    what = f"{dept} › {ch}" if ch else dept
+    note = {"avoid": "The scanner will skip it within 30 seconds (once it has been heard, so its index is known).",
+            "log": "New calls are recorded but not transcribed or analyzed.",
+            "normal": "Back to normal. If it was avoided, the scanner stops skipping it within 30 seconds."}[mode]
+    return redirect(f"/channels?msg={what}: {mode}. {note}#d-{dept}")
+
+
+# ------------------------------------------------------------------ paging tones
+
+@app.route("/tones")
+def tones_view():
+    since = time.time() - 30 * 86400
+    rows = [dict(r) for r in db().execute(
+        "SELECT t.call_id, t.a, t.b, c.started_at, c.channel, c.department, c.transcript, c.audio_path, c.freq_tgid "
+        "FROM call_tones t JOIN calls c ON c.id=t.call_id WHERE c.started_at >= ? ORDER BY c.started_at DESC", (since,))]
+    names = {(r["a"], r["b"]): dict(r) for r in db().execute("SELECT * FROM tone_names")}
+    groups = []
+    for g in tones.group([(r["a"], r["b"]) for r in rows]):
+        key = g[0]
+        members = [r for r in rows if tones.same_pair((r["a"], r["b"]), key)]
+        # speech in the paged call and the next call on the same channel within 60 s
+        texts = []
+        for r in members[:30]:
+            texts.append(r["transcript"] or "")
+            nxt = db().execute("SELECT transcript FROM calls WHERE freq_tgid=? AND id>? AND started_at<=? "
+                               "ORDER BY id LIMIT 1", (r["freq_tgid"], r["call_id"], r["started_at"] + 60)).fetchone()
+            if nxt:
+                texts.append(nxt[0] or "")
+        named = next((v for k, v in names.items() if tones.same_pair(k, key)), None)
+        groups.append({
+            "a": round(sum(p[0] for p in g) / len(g), 1), "b": round(sum(p[1] for p in g) / len(g), 1),
+            "n": len(members), "n7": sum(1 for r in members if r["started_at"] >= time.time() - 7 * 86400),
+            "last": members[0], "channels": sorted({r["channel"] for r in members}),
+            "suggest": tones.suggest(texts), "named": named,
+            "sample": next((r for r in members if r["transcript"]), members[0]),
+        })
+    groups.sort(key=lambda g: (g["named"] is None, -g["n"]))
+    checked = db().execute("SELECT COUNT(*) FROM calls WHERE tones_checked=1 AND started_at>=?", (since,)).fetchone()[0]
+    return render_template("tones.html", nav="tones", groups=groups, checked=checked, msg=request.args.get("msg"),
+                           fmt=tones.fmt_pair)
+
+
+@app.post("/tones/name")
+def tones_name():
+    a, b = float(request.form["a"]), float(request.form["b"])
+    name = request.form.get("name", "").strip()[:60]
+    near = 1 if request.form.get("near") else 0
+    # replace any existing name for the same pair (measured frequencies wobble slightly)
+    for r in db().execute("SELECT a, b FROM tone_names").fetchall():
+        if tones.same_pair((r["a"], r["b"]), (a, b)):
+            db().execute("DELETE FROM tone_names WHERE a=? AND b=?", (r["a"], r["b"]))
+    if name:
+        db().execute("INSERT INTO tone_names (a, b, name, near) VALUES (?,?,?,?)", (a, b, name, near))
+    db().commit()
+    label = tones.fmt_pair((a, b))
+    return redirect(f"/tones?msg={label}: " + (f"named {name}" + (" (real-time alert when paged)" if near else "")
+                                               if name else "name removed"))
 
 
 # ------------------------------------------------------------------ API + audio

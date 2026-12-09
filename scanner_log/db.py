@@ -88,6 +88,58 @@ CREATE TABLE IF NOT EXISTS geocache (
     fetched_at REAL NOT NULL
 );
 
+-- What the scanner calls each channel we've heard, with its database indexes (learned with GSI while
+-- receiving). Keyed on the GLG names that calls are stored under.
+CREATE TABLE IF NOT EXISTS channels (
+    department TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    system_name TEXT,
+    system_index TEXT,
+    dept_index TEXT,
+    chan_kind TEXT,                           -- TGID | CFREQ
+    chan_index TEXT,
+    freq_tgid TEXT,
+    first_seen REAL,
+    last_seen REAL,
+    PRIMARY KEY (department, channel)
+);
+
+-- What to do with a department (channel = '') or a single channel:
+--   normal = record + transcribe + analyze; log = record only; avoid = the scanner skips it
+CREATE TABLE IF NOT EXISTS channel_rules (
+    department TEXT NOT NULL,
+    channel TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (department, channel)
+);
+
+-- Avoids the recorder has set on the scanner (AVD), so it can undo them when a rule goes away.
+-- The serial thread owns the port and reconciles this table with channel_rules every 30 s.
+CREATE TABLE IF NOT EXISTS scanner_avoids (
+    kind TEXT NOT NULL,                       -- DEPT | TGID | CFREQ
+    idx TEXT NOT NULL,
+    label TEXT,
+    applied_at REAL NOT NULL,
+    reply TEXT,
+    PRIMARY KEY (kind, idx)
+);
+
+-- Paging tones found in call audio (tones.py), and names given to tone pairs.
+CREATE TABLE IF NOT EXISTS call_tones (
+    call_id INTEGER NOT NULL REFERENCES calls(id),
+    a REAL NOT NULL,
+    b REAL NOT NULL,                          -- 0 = single long tone
+    PRIMARY KEY (call_id, a, b)
+);
+CREATE TABLE IF NOT EXISTS tone_names (
+    a REAL NOT NULL,
+    b REAL NOT NULL,
+    name TEXT NOT NULL,
+    near INTEGER NOT NULL DEFAULT 0,          -- 1 = this agency covers home: a page is a real-time alert
+    PRIMARY KEY (a, b)
+);
+
 CREATE TABLE IF NOT EXISTS analyzer_runs (
     id INTEGER PRIMARY KEY,
     started_at REAL NOT NULL,
@@ -119,7 +171,9 @@ MIGRATIONS = [("analyzer_runs", "trigger", "TEXT"), ("analyzer_runs", "mode", "T
               ("incidents", "geo_lat", "REAL"), ("incidents", "geo_lon", "REAL"),
               ("incidents", "geo_kind", "TEXT"),   # address | road | place | town | local
               ("incidents", "geo_label", "TEXT"),  # what it matched (OSM display name)
-              ("incidents", "geo_for", "TEXT")]    # location|hits the estimate was made for
+              ("incidents", "geo_for", "TEXT"),  # location|hits the estimate was made for
+              ("calls", "mode", "TEXT"),           # NULL/normal, or 'log' = not transcribed/analyzed
+              ("calls", "tones_checked", "INTEGER")]  # 1 once tones.py has looked at it
 
 
 def migrate(conn: sqlite3.Connection) -> None:

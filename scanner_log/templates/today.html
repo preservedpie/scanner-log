@@ -41,7 +41,7 @@
 {% if alerts %}
 <h2>Alerts</h2>
 {% for a in alerts %}
-<div class="alert"><span class="t">{{ a.created_at|hm }}</span>{% if a.incident_id %}<a href="/incident/{{ a.incident_id }}">{{ a.title }}</a>{% else %}{{ a.title }}{% endif %}
+<div class="alert"><span class="t">{{ a.created_at|hm }}</span>{% if a.incident_id %}<a href="/incident/{{ a.incident_id }}">{{ a.title }}</a>{% elif a.call_id %}<a href="/?before={{ a.call_id + 1 }}">{{ a.title }}</a> <span class="chip">live</span>{% else %}{{ a.title }}{% endif %}
   <span class="dim">{{ '📱' if a.delivered else '' }}</span></div>
 {% endfor %}
 {% endif %}

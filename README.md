@@ -20,7 +20,9 @@ Logs, records and transcribes everything a **Uniden BCD436HP** scanner hears.
 | `/today` | briefing, alerts, weather, incidents: *Near you*, *Around the county*, routine (collapsed); browse by day |
 | `/incident/<id>` | one incident's radio traffic across channels in time order, with **play all** |
 | `/conversations` | back-and-forth on each channel (calls < 2 min apart), filter by day/channel/words, **play all** |
-| `/` | every call, live, searchable |
+| `/` | every call, live, searchable; paging tones shown as 🔔 chips |
+| `/channels` | everything heard (7 days), per department/channel: **normal**, **log** (audio only) or **avoid** (the scanner skips it) |
+| `/tones` | fire/EMS paging tone pairs heard, with a suggested agency name; name them and mark the ones that cover home |
 | `/system` | job control + diagnostics: run the analyzer now, rebuild today's summary, retry failed transcriptions; live job progress, run history, analyzer log, recorder/whisper/LLM/storage/service health |
 
 **On-demand runs without privileges:** the web app (user `scanner`) writes
@@ -67,6 +69,35 @@ with every answer cached in the `geocache` table. Settings: `HOME_LATLON`, `GEO_
 `set -a; . /etc/scanner-log.env; set +a; runuser -u scanner -- env DATA_DIR=$DATA_DIR /opt/scanner-log/.venv/bin/python -m scanner_log.geo 14`.
 Alerts include the estimate too.
 
+### Channel filtering (`/channels`)
+
+A scanner in Full Database mode hears everything in range, including statewide systems far away. Per department
+or channel (a channel setting beats its department's):
+
+- **normal**: record, transcribe, analyze.
+- **log**: keep the audio only. No Whisper, no LLM, not in the digest. Saves CPU; switch back any time.
+- **avoid**: the scanner itself skips it, so it never ties up the receiver while something you care about is
+  talking. The recorder's serial thread reconciles the scanner with the rules every 30 s
+  (`AVD,<DEPT|TGID|CFREQ>,<index>,0,1`, undone with status `3`; tested on a BCD436HP, firmware 1.28.14) and
+  remembers what it set in `scanner_avoids`, so it only undoes its own avoids. The scanner's database index for a
+  channel is learned with `GSI` the first time it is received, so an avoid takes effect once it's been heard.
+
+### Paging tones (`/tones`)
+
+Fire/EMS pagers are set off by two-tone sequential tones (≈1 s tone A, ≈3 s tone B; some agencies use one long
+tone). `tones.py` finds them in every call's audio with an FFT (steady, pure tones ≥ 0.4 s in 250–3200 Hz), in
+code, so it works when Whisper hears nothing. Each pair is listed with the most common words spoken after it as a
+suggested name. Name the pair, and tick **near home** for the agencies that cover you. Backfill older calls with
+`python -m scanner_log.tones 30` (run as the `scanner` user with the env file loaded).
+
+### Real-time alerts
+
+`realtime.py` checks each call as soon as it's transcribed, without waiting for the hourly analyzer. It alerts on:
+a page for a near-home tone pair (scheduled test pages are skipped), the home town or a watch place named with
+"respond…" on a fire/EMS channel, or the home town/watch place with big-event words (fire, shots, crash,
+trapped, …). Same-named roads elsewhere are not enough, unlike the analyzer's "near". One alert per channel per
+`REALTIME_COOLDOWN_MIN` (10). `REALTIME_ALERTS=0` turns it off.
+
 ### Phone alerts
 
 Alerts always show on `/today`. To also push them to a phone via Home Assistant, create a long-lived token in HA
@@ -83,6 +114,10 @@ data subscription. Not wired in.
 | Path | What |
 |---|---|
 | `scanner_log/glg.py` | `GLG` reply parser |
+| `scanner_log/uniden.py` | `GSI` / `GLT` / `AVD` remote commands (XML replies) |
+| `scanner_log/channels.py` | channel rules, learning scanner indexes, keeping the scanner's avoids in sync |
+| `scanner_log/tones.py` | paging-tone detection, pair naming helpers, backfill |
+| `scanner_log/realtime.py` | real-time alert rules |
 | `scanner_log/segmenter.py` | squelch/metadata → call boundaries (pure, unit-tested) |
 | `scanner_log/recorder.py` | serial poller, audio capture, call writer, whisper worker |
 | `scanner_log/web.py` | Flask UI + `/api/calls`, `/api/status` |
