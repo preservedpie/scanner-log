@@ -82,3 +82,28 @@ def test_system_page_renders(tmp_path, monkeypatch):
     assert r.status_code == 302
     assert conn.execute("SELECT transcribed_at FROM calls WHERE transcribe_error IS NOT NULL").fetchone()[0] is None
     assert c.get("/api/system/job").get_json()["state"] == "queued"
+
+
+def test_api_today(tmp_path, monkeypatch):
+    from scanner_log import db, web
+    conn = db.connect(tmp_path / "calls.db")
+    now = time.time()
+    for i, (ch, tx) in enumerate([("Fire Dispatch", "engine 5 respond"), ("Sheriff", ""),
+                                  ("Sheriff", "unit 12 clear")]):
+        conn.execute("INSERT INTO calls (started_at, duration, channel, transcript, transcribed_at, audio_path) "
+                     "VALUES (?,?,?,?,?,?)", (now - 300 + i * 60, 3, ch, tx, now, f"{i}.mp3"))
+    for title, interest, near in [("Grass fire", 4, 1), ("Traffic stop", 1, 0), ("Crash", 3, 0)]:
+        cur = conn.execute("INSERT INTO incidents (created_at, updated_at, first_call_at, last_call_at, title, "
+                           "interest, near) VALUES (?,?,?,?,?,?,?)", (now, now, now - 300, now - 200, title,
+                                                                      interest, near))
+        conn.execute("INSERT INTO incident_calls (incident_id, call_id) VALUES (?, 1)", (cur.lastrowid,))
+    conn.execute("INSERT INTO digests (day, updated_at, text) VALUES (?,?,?)",
+                 (time.strftime("%Y-%m-%d"), now, "Quiet day."))
+    conn.commit()
+    monkeypatch.setattr(web, "_conn", conn)
+    d = web.app.test_client().get("/api/today").get_json()
+    assert d["calls"] == 3 and d["digest"] == "Quiet day."
+    assert [i["title"] for i in d["near"]] == ["Grass fire"]
+    assert [i["title"] for i in d["notable"]] == ["Crash"] and d["routine_count"] == 1
+    assert [c["transcript"] for c in d["recent"]] == ["unit 12 clear", "engine 5 respond"]
+    assert d["recorder_alive"] is False

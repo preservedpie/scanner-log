@@ -282,6 +282,44 @@ def api_status():
     return jsonify(st)
 
 
+@app.route("/api/today")
+def api_today():
+    """Compact JSON of the Today page, for small displays (e-paper etc.)."""
+    day = parse_day(request.args.get("date"))
+    lo, hi = bounds(day)
+    incs = incident_rows(lo, hi)
+    digest = db().execute("SELECT * FROM digests WHERE day=?", (day.strftime("%Y-%m-%d"),)).fetchone()
+
+    def inc(i):
+        g = i.get("geo") or {}
+        return {"id": i["id"], "title": i["title"], "summary": i["summary"], "category": i["category"],
+                "interest": i["interest"], "near": bool(i["near"]), "first_call_at": i["first_call_at"],
+                "last_call_at": i["last_call_at"], "calls": i["ncalls"], "channels": i["channels"],
+                "distance": g.get("text")}
+
+    recent = [dict(r) for r in db().execute(
+        "SELECT c.started_at, c.channel, c.transcript, i.title AS incident_title FROM calls c "
+        "LEFT JOIN incident_calls ic ON ic.call_id=c.id LEFT JOIN incidents i ON i.id=ic.incident_id "
+        "WHERE c.started_at>=? AND c.started_at<? AND COALESCE(TRIM(c.transcript), '') != '' "
+        "GROUP BY c.id ORDER BY c.started_at DESC LIMIT ?",
+        (lo, hi, min(request.args.get("recent", 10, type=int), 50)))]
+    heartbeat = db().execute("SELECT value FROM status WHERE key='heartbeat'").fetchone()
+    run = db().execute("SELECT finished_at FROM analyzer_runs ORDER BY id DESC LIMIT 1").fetchone()
+    return jsonify({
+        "day": day.strftime("%Y-%m-%d"),
+        "calls": db().execute("SELECT COUNT(*) FROM calls WHERE started_at>=? AND started_at<?",
+                              (lo, hi)).fetchone()[0],
+        "digest": digest["text"] if digest else None,
+        "digest_updated_at": digest["updated_at"] if digest else None,
+        "near": [inc(i) for i in incs if i["near"]],
+        "notable": [inc(i) for i in incs if not i["near"] and (i["interest"] or 0) >= 3],
+        "routine_count": sum(1 for i in incs if not i["near"] and (i["interest"] or 0) < 3),
+        "recent": recent,
+        "recorder_alive": bool(heartbeat) and time.time() - float(heartbeat[0]) < 15,
+        "last_analyzer_run_at": run["finished_at"] if run else None,
+    })
+
+
 @app.route("/audio/<path:rel>")
 def audio(rel):
     if not rel.endswith(".mp3"):
