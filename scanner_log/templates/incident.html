@@ -1,9 +1,13 @@
 {% extends "base.html" %}
 {% block title %}{{ inc.title }}{% endblock %}
+{% block style %}
+  button.pin { font-size:12px; vertical-align:middle; color:var(--dim) } button.pin.on { color:var(--green); border-color:var(--green) }
+{% endblock %}
 {% block main %}
 <p><a href="/today?date={{ day }}">‹ {{ day }}</a></p>
 <h1 style="font-size:20px;color:var(--ink);text-transform:none;letter-spacing:0">
-  <span class="badge i{{ inc.interest }}">{{ inc.interest }}</span> {{ inc.title }}</h1>
+  <span class="badge i{{ inc.interest }}">{{ inc.interest }}</span> {{ inc.title }}
+  <form method="post" action="/pin/incident/{{ inc.id }}" style="display:inline"><button class="pin {{ 'on' if inc.keep }}" title="{{ 'Pinned: kept forever with all its calls and audio. Click to unpin.' if inc.keep else 'Keep this incident, its calls and audio forever (exempt from retention)' }}">📌 {{ 'kept forever' if inc.keep else 'keep' }}</button></form></h1>
 <div class="dim">{{ inc.category }} · {{ inc.first_call_at|ts }} – {{ inc.last_call_at|hm }} · {{ 'ongoing' if inc.status == 'open' else 'closed' }}</div>
 <div style="margin:6px 0">
   {% if inc.location %}<span class="chip">📍 {{ inc.location }}</span>{% endif %}

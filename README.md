@@ -23,6 +23,7 @@ Logs, records and transcribes everything a **Uniden BCD436HP** scanner hears.
 | `/` | every call, live; full-text search (prefix words, `"phrases"`, `-exclude`, `OR`) with range / near-home / paged / hide-log-only filters and a match count; paging tones shown as 🔔 chips; ✎ on a call opens it in Fixes |
 | `/map` | incidents on an OpenStreetMap map (Leaflet, vendored), sized/coloured by interest, rough road/town guesses dashed; range, interest, near-home and category filters |
 | `/trends` | 7-day stat tiles vs the week before; calls per day by department (channel-setting changes marked); weekday × hour heatmap; incidents per day by category; no-speech share; busiest channels this week vs last |
+| `/storage` | (from System) retention policy with a dry-run preview, audio by kind × age, steady-state projection, run cleanup / compact database, purge a department, run history |
 | `/corrections` | "Fixes": fix words Whisper keeps getting wrong, applied to all old and new transcripts; suggestions from near-misses of local names |
 | `/channels` | everything heard (7 days), per department/channel: **normal**, **log** (audio only) or **avoid** (the scanner skips it) |
 | `/tones` | fire/EMS paging tone pairs heard, with a suggested agency name; name them and mark the ones that cover home |
@@ -109,6 +110,21 @@ Corrections (`corrections.py`) are whole-word, case-insensitive phrase → repla
 about local names, so they stay out of the repo). Adding one rewrites matching transcripts at once and every new one
 from then on; Whisper's original text is kept in `calls.transcript_raw`, so removing a rule restores it.
 
+### Retention and cleanup (`/storage`)
+
+Per call, the first matching class decides how long its audio is kept (0 = forever): **📌 pinned** (call or its
+incident; forever), **important** (in a near-home or interest 3+ incident; 365 d, never less than normal),
+**paged**, **log-only channel** (30 d), **no speech** (no transcript, no tones, no incident; 14 d, and the row itself
+after 90 d), **normal** (90 d, `AUDIO_RETAIN_DAYS`). Transcripts/rows and incidents are kept forever unless you set a
+limit; calls in an incident keep their row while the incident exists. The policy is stored in the DB (`settings`),
+edited on `/storage` with a **preview** that shows exactly what the next run would delete before you save.
+
+The recorder's housekeeper thread runs `retention.run()` hourly (first run 5 min after start) and when the web app
+drops `DATA_DIR/cleanup.request` ("run cleanup now", "compact database", "purge a department"). Every run also deletes
+audio files no row points to (older than an hour), clears rows whose file is gone, removes empty folders, stores
+missing file sizes, checkpoints the WAL and optimizes the search index; `VACUUM` only on request. Runs are logged in
+`cleanup_runs`. Deleting is permanent and never happens on a page load.
+
 ### Phone alerts
 
 Alerts always show on `/today`. To also push them to a phone via Home Assistant, create a long-lived token in HA
@@ -130,6 +146,7 @@ data subscription. Not wired in.
 | `scanner_log/tones.py` | paging-tone detection, pair naming helpers, backfill |
 | `scanner_log/realtime.py` | real-time alert rules |
 | `scanner_log/search.py`, `corrections.py` | FTS query builder; transcript corrections + suggestions |
+| `scanner_log/retention.py` | retention policy, cleanup plan/apply, housekeeping, purge, storage overview |
 | `scanner_log/trends.py` | numbers for the Trends page (`static/charts/charts.js` draws them, no dependencies) |
 | `scanner_log/static/leaflet/` | Leaflet 1.9.4, vendored (BSD-2), so the map loads no third-party JS |
 | `scanner_log/segmenter.py` | squelch/metadata → call boundaries (pure, unit-tested) |

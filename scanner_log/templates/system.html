@@ -97,12 +97,13 @@
   {% set st = s.storage %}
   <div class="panel"><h3>Storage</h3><div class="kv">
     <span class="k">disk</span><span class="{{ 'bad' if st.disk_free < 2147483648 else 'warn' if st.disk_free / st.disk_total < 0.15 else 'ok' }}">{{ st.disk_free|size }} free of {{ st.disk_total|size }}</span>
-    <span class="k">audio</span><span>{{ st.audio|size }} · {{ st.audio_files }} files · kept {{ st.retention_days }} days</span>
+    <span class="k">audio</span><span>{{ st.audio|size }} · {{ st.audio_files }} files · normal audio kept {{ audio_days or 'forever' }}{{ ' days' if audio_days }}</span>
     <span class="k">database</span><span>{{ st.db|size }}</span>
     <span class="k">whisper model</span><span>{{ st.models|size }}</span>
   </div>
   {% set gb_day = (st.audio / ((s.now - first_call) / 86400)) if first_call and s.now - first_call > 3600 else none %}
-  {% if gb_day %}<div class="dim" style="font-size:12px;margin-top:6px">≈ {{ gb_day|size }}/day of audio → about {{ (gb_day * st.retention_days)|size }} at full retention</div>{% endif %}
+  {% if gb_day %}<div class="dim" style="font-size:12px;margin-top:6px">≈ {{ gb_day|size }}/day of audio</div>{% endif %}
+  <div style="margin-top:6px"><a href="/storage">Storage &amp; retention →</a> <span class="dim" style="font-size:12px">what's kept how long, cleanup, purge, pins</span></div>
   </div>
 
   <div class="panel"><h3>Services</h3>

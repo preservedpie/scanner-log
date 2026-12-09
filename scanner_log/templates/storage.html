@@ -1,0 +1,119 @@
+{% extends "base.html" %}
+{% block title %}Storage{% endblock %}
+{% block style %}
+  .grid2 { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:14px }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:4px; padding:10px 14px }
+  .panel h3 { margin:0 0 8px; font-size:13px; color:var(--amber) }
+  .kv { display:grid; grid-template-columns:150px 1fr; gap:3px 12px }
+  .kv .k { color:var(--dim) }
+  table { border-collapse:collapse; width:100%; font-size:13px }
+  td, th { padding:4px 8px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top }
+  th { color:var(--dim); font-weight:normal; font-size:12px }
+  td.num, th.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap }
+  .pol td { vertical-align:middle } .pol input[type=number] { width:80px; text-align:right }
+  .pol .help { color:var(--dim); font-size:12px }
+  .del { color:var(--orange) } .zero { color:var(--dim) }
+  .changed { border-color:var(--amber) !important }
+  .warn { color:var(--orange) } .bad { color:var(--red) } .ok { color:var(--green) }
+  .buttons { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; align-items:center }
+  .cls { white-space:nowrap }
+  details summary { cursor:pointer; color:var(--dim) }
+{% endblock %}
+{% block main %}
+<p><a href="/system">‹ System</a></p>
+{% if msg %}<div class="flash">{{ msg }}</div>{% endif %}
+{% if pending %}<div class="flash" style="border-color:var(--amber)">A cleanup request is waiting for the recorder (it checks every 5 s). Reload in a moment.</div>{% endif %}
+
+<div class="grid2">
+  <div class="panel"><h3>Now</h3><div class="kv">
+    <span class="k">disk</span><span class="{{ 'bad' if disk.disk_free < 2147483648 else 'warn' if disk.disk_free / disk.disk_total < 0.15 else 'ok' }}">{{ disk.disk_free|size }} free of {{ disk.disk_total|size }}</span>
+    <span class="k">audio</span><span>{{ ov.audio_total|size }} · {{ '{:,}'.format(ov.audio_files) }} files</span>
+    <span class="k">database</span><span>{{ disk.db|size }}</span>
+    <span class="k">whisper model</span><span>{{ disk.models|size }}</span>
+    <span class="k">new audio</span><span>≈ {{ ov.per_day|size }}/day (last 7 days)</span>
+    <span class="k">settles at</span><span>≈ {{ ov.steady|size }} of audio with the saved policy{% if ov.growing_per_year %}, plus ≈ {{ ov.growing_per_year|size }}/year kept forever{% endif %}</span>
+    <span class="k">pinned 📌</span><span>{{ pinned.incidents }} incidents, {{ pinned.calls }} calls (kept forever)</span>
+  </div></div>
+
+  <div class="panel"><h3>Next cleanup would delete</h3>
+    {% set a = next.audio %}{% set r = next.rows %}
+    {% if not a and not r and not next.incidents and not next.runs %}<p class="dim">Nothing: everything is within the {{ 'previewed' if candidate else 'saved' }} policy.</p>{% else %}
+    <table>
+      <tr><th>what</th><th class="num">calls</th><th class="num">size</th></tr>
+      {% for cls, v in a.items() %}<tr><td>audio of {{ cls }} calls</td><td class="num del">{{ '{:,}'.format(v.n) }}</td><td class="num">{{ v.bytes|size }}</td></tr>{% endfor %}
+      {% for cls, v in r.items() %}<tr><td>{{ cls }} calls, entirely (row + transcript + audio)</td><td class="num del">{{ '{:,}'.format(v.n) }}</td><td class="num">{{ v.bytes|size }}</td></tr>{% endfor %}
+      {% if next.incidents %}<tr><td>incidents (and their alerts)</td><td class="num del">{{ next.incidents }}</td><td></td></tr>{% endif %}
+      {% if next.runs %}<tr><td>analyzer run history rows</td><td class="num del">{{ next.runs }}</td><td></td></tr>{% endif %}
+    </table>{% endif %}
+    <p class="dim" style="font-size:12px">{{ 'With the previewed settings (not saved).' if candidate else 'Runs hourly by itself.' }} Also every run: deletes audio files no call points to,
+      clears calls whose file is gone, removes empty folders, tidies the database and search index.</p>
+    <form method="post" action="/storage/run" class="buttons">
+      <button name="action" value="run">run cleanup now</button>
+      <button name="action" value="vacuum" title="Also rebuild the database file to give back free space; takes a few seconds">run + compact database</button>
+    </form>
+  </div>
+</div>
+
+<h2>Retention policy</h2>
+<form method="post" action="/storage/policy">
+<table class="pol">
+  <tr><th>keep</th><th class="num">days</th><th></th></tr>
+  {% for k, (default, label, help) in fields.items() %}
+  <tr><td>{{ label }}<div class="help">{{ help }}{% if default %} Default {{ default }}.{% else %} Default: forever.{% endif %}</div></td>
+      <td class="num"><input type="number" min="0" step="1" name="{{ k }}" value="{{ pol[k] }}" class="{{ 'changed' if candidate and pol[k] != saved[k] }}"></td>
+      <td class="dim">{{ 'forever' if pol[k] == 0 else '' }}{% if candidate and pol[k] != saved[k] %} <span class="warn">(saved: {{ saved[k] or 'forever' }})</span>{% endif %}</td></tr>
+  {% endfor %}
+</table>
+<p class="dim" style="font-size:12px;max-width:760px">0 = keep forever. 📌 pinned incidents and calls are never deleted; calls that belong to an incident keep their row
+  (and transcript) as long as the incident exists. Deleting is permanent: use <b>preview</b> to see the effect first.</p>
+<div class="buttons"><button name="action" value="preview">preview</button><button name="action" value="save">save</button></div>
+</form>
+
+<h2>Audio on disk, by kind and age</h2>
+<table>
+  <tr><th>kind</th>{% for b in ov.buckets %}<th class="num">{{ b }}</th>{% endfor %}<th class="num">kept</th><th class="num">calls (rows)</th></tr>
+  {% for cls in classes %}{% set g = ov.grid[cls] %}
+  <tr><td class="cls">{{ {'pinned': '📌 pinned', 'important': 'important (near / 3+)', 'paged': '🔔 paged', 'normal': 'normal',
+                         'log': 'log-only channel', 'nospeech': 'no speech'}[cls] }}</td>
+    {% for n, b in g %}<td class="num {{ 'zero' if not n }}">{{ b|size if n else '–' }}</td>{% endfor %}
+    {% set lim = limits[cls] %}
+    <td class="num dim">{{ (lim ~ ' d') if lim else 'forever' }}</td>
+    <td class="num dim">{{ '{:,}'.format(ov.rows[cls]) }}</td></tr>
+  {% endfor %}
+</table>
+
+<h2 id="purge">Purge a department</h2>
+<p class="dim" style="max-width:760px">Delete everything recorded from one department, whatever its age: e.g. a far-away one you've since set to
+  avoid. <b>Audio only</b> keeps the transcripts; <b>calls and audio</b> deletes the calls too, except those in an incident or pinned
+  (those keep their row; their audio goes). Permanent.</p>
+<form method="post" action="/storage/run" class="buttons">
+  <input type="hidden" name="action" value="purge">
+  <select name="department" required><option value="">department…</option>
+    {% for d in depts %}<option value="{{ d.department }}">{{ d.department }} · {{ '{:,}'.format(d.n) }} calls · {{ d.bytes|size }}{{ ' · ' ~ d.mode if d.mode != 'normal' }}</option>{% endfor %}
+  </select>
+  <select name="scope"><option value="audio">audio only</option><option value="all">calls and audio</option></select>
+  <label class="dim"><input type="checkbox" name="confirm" value="yes"> yes, delete permanently</label>
+  <button>purge</button>
+</form>
+
+<h2>Cleanup runs</h2>
+{% if runs %}
+<table>
+  <tr><th>when</th><th>trigger</th><th>deleted</th><th>housekeeping</th><th class="num">took</th></tr>
+  {% for r in runs %}{% set s = r.s %}{% set h = s.housekeeping or {} %}
+  <tr><td class="dim">{{ r.started_at|ts }}</td>
+    <td>{{ r.trigger }}{% if r.req.action and r.req.action != 'run' %} · {{ r.req.action }}{% if r.req.department %} {{ r.req.department }} ({{ r.req.scope }}){% endif %}{% endif %}</td>
+    <td>{% if r.error %}<span class="bad">error: {{ r.error }}</span>{% else %}
+      {% set na = (s.audio or {}).values()|sum(attribute='n') %}{% set nr = s.calls_deleted or 0 %}
+      {{ 'nothing' if not na and not nr and not s.incidents else '' }}{% if na %}audio of {{ na }} calls{% endif %}{% if nr %}{{ ', ' if na }}{{ nr }} calls{% endif %}{% if s.incidents %}, {{ s.incidents }} incidents{% endif %}{% if s.audio_bytes %} · {{ s.audio_bytes|size }}{% endif %}{% endif %}</td>
+    <td class="dim">{% if h.orphans %}{{ h.orphans }} orphan files ({{ h.orphan_bytes|size }}) · {% endif %}{% if h.missing_cleared %}{{ h.missing_cleared }} missing files cleared · {% endif %}{% if h.vacuum_saved is defined %}compacted, {{ h.vacuum_saved|size }} freed{% endif %}</td>
+    <td class="num dim">{{ '%.1f s'|format(r.finished_at - r.started_at) if r.finished_at else 'running' }}</td></tr>
+  {% endfor %}
+</table>
+{% else %}<p class="dim">None yet. The first automatic run is 5 minutes after the recorder starts, then hourly.</p>{% endif %}
+
+{% if tables %}
+<details style="margin-top:18px"><summary>database tables</summary>
+<table style="max-width:420px">{% for name, b in tables %}<tr><td>{{ name }}</td><td class="num">{{ b|size }}</td></tr>{% endfor %}</table>
+</details>{% endif %}
+{% endblock %}

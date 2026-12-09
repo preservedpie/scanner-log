@@ -24,6 +24,8 @@
   .call { display:grid; grid-template-columns: 150px 1fr; gap:4px 16px; padding:10px 0; border-bottom:1px solid var(--line) }
   .call.new { animation: flash 2s }
   @keyframes flash { from { background:#2b3320 } to { background:transparent } }
+  form.pinf { display:inline } button.pin { border:none; background:none; padding:0 4px; opacity:.35; font-size:12px; cursor:pointer }
+  button.pin:hover { opacity:.8 } button.pin.on { opacity:1 }
   .fix { color:var(--dim); text-decoration:none; font-size:12px; opacity:.6 } .fix:hover { opacity:1; color:var(--amber) }
   mark { background:#5a4a1c; color:var(--ink); border-radius:2px; padding:0 1px }
   .when { color:var(--dim) } .when .dur { display:block; font-size:12px }
@@ -36,7 +38,8 @@
 {% for c in calls %}
   <div class="call" data-id="{{ c.id }}">
     <div class="when">{{ c.started_at|ts }}<span class="dur">{{ '%.1f'|format(c.duration) }}s</span></div>
-    <div class="tags"><span class="sys">{{ c.system }} ›</span> {{ c.department }} › <b>{{ c.channel }}</b> <span class="id">{{ c.freq_tgid }} {{ c.modulation }}</span></div>
+    <div class="tags"><span class="sys">{{ c.system }} ›</span> {{ c.department }} › <b>{{ c.channel }}</b> <span class="id">{{ c.freq_tgid }} {{ c.modulation }}</span>
+      <form method="post" action="/pin/call/{{ c.id }}" class="pinf"><button class="pin {{ 'on' if c.keep }}" title="{{ 'Pinned: kept forever. Click to unpin.' if c.keep else 'Keep this call and its audio forever' }}">📌</button></form></div>
     {% if c.tones %}<div class="inc">{% for t in c.tones %}<a class="chip" href="/tones">🔔 {{ t }}</a>{% endfor %}</div>{% endif %}
     {% if c.mode == 'log' %}<div class="text empty">[logged only, not transcribed: <a href="/channels#d-{{ c.department }}">channel setting</a>]</div>
     {% elif c.transcribed_at is none %}<div class="text pending">transcribing…</div>

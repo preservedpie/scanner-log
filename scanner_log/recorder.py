@@ -8,6 +8,8 @@ Threads:
             `log`/`avoid` channels are saved but not queued for Whisper
   whisper - finds paging tones (tones.py), transcribes saved calls (also picks up any backlog
             after a restart), then checks for a real-time alert (realtime.py)
+  housekeeper - retention + cleanup (retention.py): hourly, or when the web app drops
+            DATA_DIR/cleanup.request. Its own thread so deleting never stalls audio capture.
 """
 from __future__ import annotations
 
@@ -25,7 +27,7 @@ from pathlib import Path
 import numpy as np
 import serial
 
-from . import channels, corrections, realtime, tones
+from . import channels, corrections, realtime, retention, tones
 from .db import connect
 from .glg import Reception, parse_glg
 from .segmenter import Call, CallSegmenter
@@ -47,7 +49,6 @@ CFG = {
         # Add local town/street names via WHISPER_PROMPT in /etc/scanner-log.env to improve accuracy.
         "Police, fire and EMS radio dispatch. 10-4, copy, en route, on scene.",
     ),
-    "AUDIO_RETAIN_DAYS": int(os.environ.get("AUDIO_RETAIN_DAYS", "90")),
 }
 
 IN_RATE, IN_CH, OUT_RATE = 48000, 2, 16000
@@ -122,10 +123,10 @@ def save_call(conn, call: Call, data_dir: Path, mode: str = "normal") -> tuple[i
     logged_only = mode != "normal"   # 'log', or 'avoid' that slipped through before the scanner knew
     cur = conn.execute(
         "INSERT INTO calls (started_at, duration, freq_tgid, modulation, system, department, channel,"
-        " sys_tag, chan_tag, nac, audio_path, mode, transcribed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        " sys_tag, chan_tag, nac, audio_path, mode, transcribed_at, audio_bytes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (call.started_at, len(audio) / OUT_RATE, m.freq_tgid, m.modulation, m.system, m.department,
          m.channel, m.sys_tag, m.chan_tag, m.nac, str(rel), "log" if logged_only else None,
-         time.time() if logged_only else None),
+         time.time() if logged_only else None, path.stat().st_size),
     )
     conn.commit()
     return cur.lastrowid, path
@@ -201,18 +202,29 @@ class Transcriber(threading.Thread):
             conn.commit()
 
 
-def prune_audio(conn, data_dir: Path, days: int) -> None:
-    if days <= 0:
-        return
-    cutoff = time.time() - days * 86400
-    rows = conn.execute("SELECT id, audio_path FROM calls WHERE started_at < ? AND audio_path IS NOT NULL",
-                        (cutoff,)).fetchall()
-    for r in rows:
-        (data_dir / "audio" / r["audio_path"]).unlink(missing_ok=True)
-        conn.execute("UPDATE calls SET audio_path=NULL WHERE id=?", (r["id"],))
-    conn.commit()
-    if rows:
-        log.info("pruned audio for %d calls older than %d days", len(rows), days)
+class Housekeeper(threading.Thread):
+    """Retention + cleanup, hourly or on request from the web UI (retention.py)."""
+    EVERY = 3600.0
+
+    def __init__(self, db_path: Path, data_dir: Path):
+        super().__init__(name="housekeeper", daemon=True)
+        self.db_path, self.data_dir = db_path, data_dir
+
+    def run(self) -> None:
+        conn = connect(self.db_path)
+        last = time.time() - self.EVERY + 300      # first scheduled run 5 min after start
+        while True:
+            try:
+                what = retention.take_request(self.data_dir)
+                if what is not None:
+                    retention.run(conn, self.data_dir, "manual", what)
+                    last = time.time()
+                elif time.time() - last > self.EVERY:
+                    retention.run(conn, self.data_dir, "hourly")
+                    last = time.time()
+            except Exception:
+                log.exception("housekeeper")
+            time.sleep(5)
 
 
 def set_status(conn, **kv) -> None:
@@ -236,12 +248,13 @@ def main() -> None:
     poller.start()
     tx = Transcriber(db_path, data_dir)
     tx.start()
+    Housekeeper(db_path, data_dir).start()
 
     seg = CallSegmenter(rate=OUT_RATE, hang=CFG["HANG_TIME"], min_duration=CFG["MIN_DURATION"])
     chunk_bytes = int(IN_RATE * CHUNK_SECONDS) * IN_CH * 2
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
 
-    last_status = last_prune = last_rules = 0.0
+    last_status = last_rules = 0.0
     rules: dict = {}
     while True:
         proc = subprocess.Popen(
@@ -270,9 +283,6 @@ def main() -> None:
                     set_status(conn, glg=poller.raw, serial_ok=int(poller.healthy), audio_rms=round(rms, 1),
                                queue=tx.q.qsize(), heartbeat=now)
                     last_status = now
-                if now - last_prune > 3600:
-                    prune_audio(conn, data_dir, CFG["AUDIO_RETAIN_DAYS"])
-                    last_prune = now
         finally:
             proc.kill()
         log.warning("arecord exited (rc=%s); restarting in 5s", proc.wait())

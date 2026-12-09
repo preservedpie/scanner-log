@@ -13,7 +13,7 @@ from flask import Flask, abort, jsonify, redirect, render_template, request, sen
 from markupsafe import Markup, escape
 
 from . import channels as chan
-from . import config, conversations, corrections, geo, realtime, search, system, tones, trends
+from . import config, conversations, corrections, geo, realtime, retention, search, system, tones, trends
 from .db import connect
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/var/lib/scanner-log"))
@@ -288,6 +288,7 @@ def fmt_size(n):
 @app.route("/system")
 def system_view():
     return render_template("system.html", nav="system", s=system.collect(db()), msg=request.args.get("msg"),
+                           audio_days=retention.policy(db())["audio_days"],
                            push=bool(os.environ.get("HA_TOKEN")),
                            first_call=db().execute("SELECT MIN(started_at) FROM calls WHERE audio_path IS NOT NULL").fetchone()[0])
 
@@ -480,6 +481,89 @@ def trends_view():
     for c in t["channels"]:
         c["mode"] = chan.mode_for(rules, c["department"], c["channel"])
     return render_template("trends.html", nav="trends", t=t, ranges=TREND_RANGES, days=days)
+
+
+# ------------------------------------------------------------------ storage: retention + cleanup
+
+def db_tables() -> list[tuple[str, int]]:
+    try:
+        rows = db().execute("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name ORDER BY 2 DESC LIMIT 10").fetchall()
+        return [(r[0], r[1]) for r in rows]
+    except sqlite3.OperationalError:      # dbstat not compiled in
+        return []
+
+
+def storage_page(candidate: dict | None = None, msg: str | None = None):
+    saved = retention.policy(db())
+    pol = candidate or saved
+    nxt = retention.plan(db(), pol, data_dir=DATA_DIR).summary()
+    runs = []
+    for r in db().execute("SELECT * FROM cleanup_runs ORDER BY id DESC LIMIT 15"):
+        r = dict(r)
+        r["s"] = json.loads(r["summary"] or "{}")
+        r["req"] = json.loads(r["request"] or "{}")
+        runs.append(r)
+    depts = [dict(r) for r in db().execute(
+        "SELECT department, COUNT(*) AS n, SUM(audio_path IS NOT NULL) AS files, SUM(COALESCE(audio_bytes,0)) AS bytes "  # sizes fill in after the first cleanup
+        "FROM calls GROUP BY department ORDER BY n DESC")]
+    rules = chan.load_rules(db())
+    for d in depts:
+        d["mode"] = rules.get((d["department"], ""), "normal")
+    pinned = {"calls": db().execute("SELECT COUNT(*) FROM calls WHERE keep=1").fetchone()[0],
+              "incidents": db().execute("SELECT COUNT(*) FROM incidents WHERE keep=1").fetchone()[0]}
+    return render_template("storage.html", nav="system", ov=retention.overview(db(), data_dir=DATA_DIR), next=nxt, pol=pol,
+                           saved=saved, candidate=candidate is not None, fields=retention.FIELDS, runs=runs,
+                           depts=depts, disk=system.storage(), tables=db_tables(), pinned=pinned,
+                           pending=(DATA_DIR / retention.REQUEST).exists(), msg=msg or request.args.get("msg"),
+                           classes=retention.CLASSES,
+                           limits={c: retention.audio_limit(c, pol) for c in retention.CLASSES})
+
+
+@app.route("/storage")
+def storage_view():
+    return storage_page()
+
+
+@app.post("/storage/policy")
+def storage_policy():
+    try:
+        values = {k: max(0, int(request.form.get(k, "") or 0)) for k in retention.FIELDS}
+    except ValueError:
+        return redirect("/storage?msg=Days must be whole numbers (0 = keep forever).")
+    if request.form.get("action") == "preview":
+        return storage_page(candidate=values, msg="Preview only: nothing saved. The numbers below are what the next "
+                                                  "cleanup would delete with these settings.")
+    retention.save_policy(db(), {k: str(v) for k, v in values.items()})
+    s = retention.plan(db(), data_dir=DATA_DIR).summary()
+    return redirect(f"/storage?msg=Saved. The next cleanup (hourly, or 'run cleanup now') will delete audio of "
+                    f"{sum(x['n'] for x in s['audio'].values())} calls and {s['calls_deleted']} call rows.")
+
+
+@app.post("/storage/run")
+def storage_run():
+    action = request.form.get("action", "run")
+    if action == "purge":
+        dept, scope = request.form.get("department", ""), request.form.get("scope", "audio")
+        if not dept or scope not in ("audio", "all") or request.form.get("confirm") != "yes":
+            return redirect("/storage?msg=Purge not started: pick a department and tick the confirmation box.#purge")
+        retention.request(DATA_DIR, action="purge", department=dept, scope=scope)
+        what = f"Purge of {dept} ({'audio only' if scope == 'audio' else 'calls and audio'})"
+    elif action == "vacuum":
+        retention.request(DATA_DIR, action="vacuum")
+        what = "Cleanup + database compaction"
+    else:
+        retention.request(DATA_DIR, action="run")
+        what = "Cleanup"
+    return redirect(f"/storage?msg={what} requested: the recorder picks it up within a few seconds. Reload to see the result.")
+
+
+@app.post("/pin/<kind>/<int:oid>")
+def pin(kind, oid):
+    table = {"call": "calls", "incident": "incidents"}.get(kind) or abort(404)
+    db().execute(f"UPDATE {table} SET keep = CASE WHEN COALESCE(keep,0)=1 THEN 0 ELSE 1 END WHERE id=?", (oid,))
+    db().commit()
+    back = request.referrer or "/"
+    return redirect(back if back.startswith(request.host_url) or back.startswith("/") else "/")
 
 
 # ------------------------------------------------------------------ transcript corrections

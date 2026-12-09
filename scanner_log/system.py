@@ -176,8 +176,7 @@ def storage() -> dict:
     audio, audio_files = dir_size(DATA_DIR / "audio")
     models, _ = dir_size(DATA_DIR / "models", ttl=86400)
     return {"disk_total": du.total, "disk_used": du.used, "disk_free": du.free, "db": db, "audio": audio,
-            "audio_files": audio_files, "models": models,
-            "retention_days": int(os.environ.get("AUDIO_RETENTION_DAYS", "90"))}
+            "audio_files": audio_files, "models": models}
 
 
 def version() -> dict:

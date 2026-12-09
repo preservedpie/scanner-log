@@ -148,6 +148,20 @@ CREATE TABLE IF NOT EXISTS corrections (
     created_at REAL NOT NULL
 );
 
+-- Small key/value settings edited in the web UI (e.g. retention.audio_days).
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT, updated_at REAL);
+
+-- Retention / cleanup runs (retention.py), shown on /storage.
+CREATE TABLE IF NOT EXISTS cleanup_runs (
+    id INTEGER PRIMARY KEY,
+    started_at REAL NOT NULL,
+    finished_at REAL,
+    trigger TEXT,                             -- hourly | manual
+    request TEXT,                             -- JSON of a manual request (purge, vacuum)
+    summary TEXT,                             -- JSON: what was deleted
+    error TEXT
+);
+
 CREATE TABLE IF NOT EXISTS analyzer_runs (
     id INTEGER PRIMARY KEY,
     started_at REAL NOT NULL,
@@ -214,7 +228,10 @@ MIGRATIONS = [("analyzer_runs", "trigger", "TEXT"), ("analyzer_runs", "mode", "T
               ("incidents", "geo_for", "TEXT"),  # location|hits the estimate was made for
               ("calls", "mode", "TEXT"),           # NULL/normal, or 'log' = not transcribed/analyzed
               ("calls", "tones_checked", "INTEGER"),     # 1 once tones.py has looked at it
-              ("calls", "transcript_raw", "TEXT")]       # Whisper's text when a correction changed it
+              ("calls", "transcript_raw", "TEXT"),       # Whisper's text when a correction changed it
+              ("calls", "audio_bytes", "INTEGER"),       # size of the mp3, for storage accounting
+              ("calls", "keep", "INTEGER"),              # 1 = pinned: never pruned (retention.py)
+              ("incidents", "keep", "INTEGER")]          # 1 = pinned with all its calls
 
 
 def migrate(conn: sqlite3.Connection) -> None:
