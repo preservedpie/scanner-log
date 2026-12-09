@@ -86,10 +86,12 @@ SCHEMA = {
 DIGEST_SYSTEM = f"""You write a short daily briefing for someone who lives in {config.HOME_NAME}, about
 what local police/fire/EMS radio traffic shows happened today. Plain, friendly, factual; no drama.
 Use only the facts given. Structure:
-1. One or two sentences: the overall picture (busy/quiet, anything big).
+1. One or two sentences on the most notable thing that happened (the biggest incident, or what was near
+   {config.HOME_NAME}). Do NOT call the day busy, quiet, active or eventful and do not quote call or incident
+   counts, unless a "Volume:" line is given; then say that, in your own words, once.
 2. "Near you:" bullet list of incidents marked NEAR (or "Nothing near {config.HOME_NAME} so far." if none).
 3. "Around the county:" bullets for the most notable other incidents (interest 3+), at most 8.
-4. If weather alerts are listed, one line about them.
+4. Only if a "Weather alerts:" line is given, one line about them. Otherwise say nothing about weather.
 Keep it under 250 words. Times are local, 24h -> write them like 3:40 PM.
 Copy addresses, places and numbers exactly as given; never add details that are not in the facts."""
 
@@ -327,6 +329,35 @@ def day_bounds(day: datetime) -> tuple[float, float]:
     return start.timestamp(), (start + timedelta(days=1)).timestamp()
 
 
+def volume_note(calls: int, prior: list[int], partial: bool, threshold: float = 0.3) -> str:
+    """Busy/quiet is decided here, not by the LLM: compare today's calls with the median of the
+    previous days over the same span. Empty string when the day is ordinary (the usual case)."""
+    prior = [p for p in prior if p > 0]
+    if len(prior) < 3:
+        return ""
+    typical = sorted(prior)[len(prior) // 2]
+    if calls >= typical * (1 + threshold):
+        word = "busier"
+    elif calls <= typical * (1 - threshold):
+        word = "quieter"
+    else:
+        return ""
+    span = " by this time of day" if partial else ""
+    return f"{word} than usual: {calls} radio calls vs about {typical} on a typical day{span}"
+
+
+def prior_call_counts(conn, day: datetime, upto: float, days: int = 7) -> list[int]:
+    """Calls on each of the previous `days` days, from midnight to the same time of day as `upto`."""
+    lo, _ = day_bounds(day)
+    span = upto - lo
+    out = []
+    for n in range(1, days + 1):
+        plo, _ = day_bounds(day - timedelta(days=n))
+        out.append(conn.execute("SELECT COUNT(*) FROM calls WHERE started_at>=? AND started_at<?",
+                                (plo, plo + span)).fetchone()[0])
+    return out
+
+
 def write_digest(conn, day: datetime) -> None:
     lo, hi = day_bounds(day)
     calls = [dict(r) for r in conn.execute("SELECT department, channel FROM calls WHERE started_at>=? AND started_at<?", (lo, hi))]
@@ -342,15 +373,20 @@ def write_digest(conn, day: datetime) -> None:
         "busiest_channels": [f"{k} ({v})" for k, v in Counter(c["channel"] for c in calls).most_common(3)],
     }
     if not incs:
-        text = f"Quiet so far: {stats['calls']} radio calls logged, nothing that added up to a notable incident."
+        text = f"Nothing that added up to a notable incident so far ({stats['calls']} radio calls logged)."
     else:
         listed = [i for i in incs if i["near"] or i["interest"] >= 2]
         lines = [f'- {"NEAR " if i["near"] else ""}interest {i["interest"]} {i["category"]} '
                  f'{hhmm(i["first_call_at"])}: {i["title"]} @ {i["location"] or "?"} -- {i["summary"]}' for i in listed]
-        facts = (f"Date: {day:%A %B %d}. Radio calls logged: {stats['calls']}. Incidents: {stats['incidents']} "
-                 f"({stats['near']} near {config.HOME_NAME}). Busiest channels: {', '.join(stats['busiest_channels'])}.\n"
-                 f"Weather alerts: {'; '.join(w['headline'] for w in wx if w['headline']) or 'none'}\n\nIncidents:\n"
-                 + "\n".join(lines))
+        now = time.time()
+        partial = now < hi
+        volume = volume_note(stats["calls"], prior_call_counts(conn, day, min(now, hi)), partial)
+        stats["volume"] = volume
+        headlines = "; ".join(w["headline"] for w in wx if w["headline"])
+        facts = (f"Date: {day:%A %B %d}. {stats['near']} incident(s) near {config.HOME_NAME}.\n"
+                 + (f"Volume: {volume}\n" if volume else "")
+                 + (f"Weather alerts: {headlines}\n" if headlines else "")
+                 + "\nIncidents:\n" + "\n".join(lines))
         text, _ = llm.chat(DIGEST_SYSTEM, facts, temperature=0.1)
     conn.execute("INSERT INTO digests (day, updated_at, text, stats) VALUES (?,?,?,?) ON CONFLICT(day) DO UPDATE "
                  "SET updated_at=excluded.updated_at, text=excluded.text, stats=excluded.stats",

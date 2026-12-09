@@ -1,4 +1,5 @@
 from scanner_log.analyze import attach_short_neighbours, should_alert, validate
+from scanner_log import analyze
 
 
 def inc(ids, existing=0, **kw):
@@ -55,3 +56,19 @@ def test_county_alert_needs_spoken_evidence():
     assert should_alert(False, 5, None, major_evidence(fire, 3))
     assert not major_evidence(fire[:1], 1)          # one call isn't enough
     assert should_alert(True, 3, None, False)       # near-home alerts don't need it
+
+
+def test_volume_note_ordinary_day_says_nothing():
+    assert analyze.volume_note(800, [780, 850, 760, 820, 900, 700, 810], partial=False) == ""
+
+
+def test_volume_note_busy_and_quiet():
+    prior = [800, 820, 790, 810, 805]
+    assert analyze.volume_note(1200, prior, partial=False).startswith("busier than usual: 1200")
+    q = analyze.volume_note(400, prior, partial=True)
+    assert q.startswith("quieter than usual: 400") and q.endswith("by this time of day")
+
+
+def test_volume_note_needs_history():
+    # fewer than 3 prior days with data (e.g. right after install) -> no claim either way
+    assert analyze.volume_note(5000, [0, 0, 800, 790], partial=False) == ""
