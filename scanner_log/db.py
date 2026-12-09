@@ -140,6 +140,14 @@ CREATE TABLE IF NOT EXISTS tone_names (
     PRIMARY KEY (a, b)
 );
 
+-- Whisper fixes (corrections.py): whole-word phrase -> replacement
+CREATE TABLE IF NOT EXISTS corrections (
+    id INTEGER PRIMARY KEY,
+    wrong TEXT NOT NULL UNIQUE,
+    right TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS analyzer_runs (
     id INTEGER PRIMARY KEY,
     started_at REAL NOT NULL,
@@ -162,7 +170,39 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA busy_timeout=30000")
     conn.executescript(SCHEMA)
     migrate(conn)
+    ensure_fts(conn)
     return conn
+
+
+# Full-text search over transcripts + channel names (SQLite FTS5, external content = calls).
+# Triggers keep it current for every writer (recorder, corrections, retries); built once on first use.
+FTS = """
+CREATE VIRTUAL TABLE IF NOT EXISTS calls_fts USING fts5(
+    transcript, department, channel, content='calls', content_rowid='id',
+    tokenize="unicode61 remove_diacritics 2 tokenchars '-'");
+CREATE TRIGGER IF NOT EXISTS calls_fts_ai AFTER INSERT ON calls BEGIN
+    INSERT INTO calls_fts(rowid, transcript, department, channel)
+    VALUES (new.id, new.transcript, new.department, new.channel);
+END;
+CREATE TRIGGER IF NOT EXISTS calls_fts_ad AFTER DELETE ON calls BEGIN
+    INSERT INTO calls_fts(calls_fts, rowid, transcript, department, channel)
+    VALUES ('delete', old.id, old.transcript, old.department, old.channel);
+END;
+CREATE TRIGGER IF NOT EXISTS calls_fts_au AFTER UPDATE OF transcript, department, channel ON calls BEGIN
+    INSERT INTO calls_fts(calls_fts, rowid, transcript, department, channel)
+    VALUES ('delete', old.id, old.transcript, old.department, old.channel);
+    INSERT INTO calls_fts(rowid, transcript, department, channel)
+    VALUES (new.id, new.transcript, new.department, new.channel);
+END;
+"""
+
+
+def ensure_fts(conn: sqlite3.Connection) -> None:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name='calls_fts'").fetchone():
+        return
+    conn.executescript(FTS)
+    conn.execute("INSERT INTO calls_fts(calls_fts) VALUES ('rebuild')")
+    conn.commit()
 
 
 # Columns added after the first release: (table, column, type)
@@ -173,7 +213,8 @@ MIGRATIONS = [("analyzer_runs", "trigger", "TEXT"), ("analyzer_runs", "mode", "T
               ("incidents", "geo_label", "TEXT"),  # what it matched (OSM display name)
               ("incidents", "geo_for", "TEXT"),  # location|hits the estimate was made for
               ("calls", "mode", "TEXT"),           # NULL/normal, or 'log' = not transcribed/analyzed
-              ("calls", "tones_checked", "INTEGER")]  # 1 once tones.py has looked at it
+              ("calls", "tones_checked", "INTEGER"),     # 1 once tones.py has looked at it
+              ("calls", "transcript_raw", "TEXT")]       # Whisper's text when a correction changed it
 
 
 def migrate(conn: sqlite3.Connection) -> None:

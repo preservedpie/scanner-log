@@ -20,7 +20,10 @@ Logs, records and transcribes everything a **Uniden BCD436HP** scanner hears.
 | `/today` | briefing, alerts, weather, incidents: *Near you*, *Around the county*, routine (collapsed); browse by day |
 | `/incident/<id>` | one incident's radio traffic across channels in time order, with **play all** |
 | `/conversations` | back-and-forth on each channel (calls < 2 min apart), filter by day/channel/words, **play all** |
-| `/` | every call, live, searchable; paging tones shown as 🔔 chips |
+| `/` | every call, live; full-text search (prefix words, `"phrases"`, `-exclude`, `OR`) with range / near-home / paged / hide-log-only filters and a match count; paging tones shown as 🔔 chips; ✎ on a call opens it in Fixes |
+| `/map` | incidents on an OpenStreetMap map (Leaflet, vendored), sized/coloured by interest, rough road/town guesses dashed; range, interest, near-home and category filters |
+| `/trends` | 7-day stat tiles vs the week before; calls per day by department (channel-setting changes marked); weekday × hour heatmap; incidents per day by category; no-speech share; busiest channels this week vs last |
+| `/corrections` | "Fixes": fix words Whisper keeps getting wrong, applied to all old and new transcripts; suggestions from near-misses of local names |
 | `/channels` | everything heard (7 days), per department/channel: **normal**, **log** (audio only) or **avoid** (the scanner skips it) |
 | `/tones` | fire/EMS paging tone pairs heard, with a suggested agency name; name them and mark the ones that cover home |
 | `/system` | job control + diagnostics: run the analyzer now, rebuild today's summary, retry failed transcriptions; live job progress, run history, analyzer log, recorder/whisper/LLM/storage/service health |
@@ -98,6 +101,14 @@ a page for a near-home tone pair (scheduled test pages are skipped), the home to
 trapped, …). Same-named roads elsewhere are not enough, unlike the analyzer's "near". One alert per channel per
 `REALTIME_COOLDOWN_MIN` (10). `REALTIME_ALERTS=0` turns it off.
 
+### Search, corrections
+
+Search uses an SQLite FTS5 index (`calls_fts`) over transcript, department and channel, kept current by triggers,
+so every writer (recorder, corrections, retries) updates it; it's built on first start (~0.2 s per 6k calls).
+Corrections (`corrections.py`) are whole-word, case-insensitive phrase → replacement rules stored in the DB (they're
+about local names, so they stay out of the repo). Adding one rewrites matching transcripts at once and every new one
+from then on; Whisper's original text is kept in `calls.transcript_raw`, so removing a rule restores it.
+
 ### Phone alerts
 
 Alerts always show on `/today`. To also push them to a phone via Home Assistant, create a long-lived token in HA
@@ -118,6 +129,9 @@ data subscription. Not wired in.
 | `scanner_log/channels.py` | channel rules, learning scanner indexes, keeping the scanner's avoids in sync |
 | `scanner_log/tones.py` | paging-tone detection, pair naming helpers, backfill |
 | `scanner_log/realtime.py` | real-time alert rules |
+| `scanner_log/search.py`, `corrections.py` | FTS query builder; transcript corrections + suggestions |
+| `scanner_log/trends.py` | numbers for the Trends page (`static/charts/charts.js` draws them, no dependencies) |
+| `scanner_log/static/leaflet/` | Leaflet 1.9.4, vendored (BSD-2), so the map loads no third-party JS |
 | `scanner_log/segmenter.py` | squelch/metadata → call boundaries (pure, unit-tested) |
 | `scanner_log/recorder.py` | serial poller, audio capture, call writer, whisper worker |
 | `scanner_log/web.py` | Flask UI + `/api/calls`, `/api/status` |

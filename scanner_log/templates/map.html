@@ -1,0 +1,139 @@
+{% extends "base.html" %}
+{% block title %}Map{% endblock %}
+{% block header %}
+<form class="filters" id="filters" onsubmit="return false">
+  <select id="days">{% for v, n in ranges.items() %}<option value="{{ v }}" {{ 'selected' if v == days }}>{{ 'last 24 h' if n == 1 else 'last %d days' % n }}</option>{% endfor %}</select>
+  <select id="minint">
+    <option value="1">all incidents</option><option value="2">interest 2+</option>
+    <option value="3" selected>interest 3+ (notable)</option><option value="4">interest 4+</option>
+  </select>
+  <label class="dim" style="align-self:center"><input type="checkbox" id="nearonly"> near home only</label>
+  <span id="cats" style="display:flex;gap:4px;flex-wrap:wrap;align-self:center"></span>
+</form>
+{% endblock %}
+{% block style %}
+  main { max-width:none; padding:0 }
+  #map { height:calc(100vh - 150px); min-height:420px; background:#0d100b }
+  /* OSM's light tiles, darkened to sit in the app's dark theme */
+  .leaflet-tile-pane { filter: invert(1) hue-rotate(180deg) brightness(.85) contrast(.9) saturate(.5) }
+  .leaflet-container { font:13px/1.4 system-ui, sans-serif }
+  .leaflet-popup-content-wrapper, .leaflet-popup-tip { background:var(--panel); color:var(--ink); border:1px solid var(--line) }
+  .leaflet-popup-content { margin:10px 12px; min-width:220px }
+  .leaflet-container a { color:var(--amber) }
+  .pop .t { font-weight:bold; margin-bottom:2px } .pop .m { color:var(--dim); font-size:12px } .pop .s { margin-top:6px }
+  .legend { background:var(--panel); color:var(--ink); border:1px solid var(--line); padding:8px 10px; border-radius:3px; font:12px/1.6 ui-monospace,monospace }
+  .legend i { display:inline-block; width:12px; height:12px; border-radius:50%; margin-right:6px; vertical-align:-1px; border:2px solid #11140f }
+  .legend i.rough { background:transparent !important; border:2px dashed #9aa08f }
+  .legend i.home { background:transparent; border:2px solid var(--green) }
+  .cat { border:1px solid var(--line); border-radius:10px; padding:0 8px; font-size:12px; color:var(--dim); cursor:pointer; user-select:none }
+  .cat.on { color:var(--ink); border-color:var(--dim) }
+  #status { padding:6px 16px; color:var(--dim) }
+  #unplaced summary { cursor:pointer } #unplaced { padding:0 16px 30px }
+  #unplaced li { margin:3px 0 }
+{% endblock %}
+{% block main %}
+<div id="status">loading…</div>
+<div id="map" role="region" aria-label="Map of incidents"></div>
+<details id="unplaced"><summary></summary><ul></ul></details>
+{% endblock %}
+{% block script %}
+<link rel="stylesheet" href="/static/leaflet/leaflet.css">
+<script src="/static/leaflet/leaflet.js"></script>
+<script>
+// Interest -> the same colours as the app's 5/4/3/2 badges; always paired with the number in the
+// popup and the legend, never colour alone.
+const INTEREST = {5: '#ff6b5a', 4: '#ff9a3d', 3: '#f0b44c', 2: '#7f8c74', 1: '#59634f'};
+const PRECISE = new Set(['address', 'place']);
+const home = {{ (home|list if home else none)|tojson }};
+const map = L.map('map', {zoomControl: true}).setView(home || [44.5, -89.5], home ? 11 : 7);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 18, attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+}).addTo(map);
+// home on its own pane above the incident pins, so it's never hidden under one
+map.createPane('home').style.zIndex = 650;
+if (home) {
+  L.circleMarker(home, {pane: 'home', radius: 10, color: '#11140f', weight: 5, fill: false, interactive: false}).addTo(map);
+  L.circleMarker(home, {pane: 'home', radius: 10, color: '#8fd46a', weight: 3, fill: false}).addTo(map).bindTooltip('home');
+}
+
+const legend = L.control({position: 'bottomleft'});
+legend.onAdd = () => {
+  const d = L.DomUtil.create('div', 'legend');
+  d.innerHTML = '<b>interest</b><br>' + [5, 4, 3, 2].map(i =>
+    `<i style="background:${INTEREST[i]}"></i>${i}${i == 5 ? ' major' : i == 4 ? ' notable' : i == 3 ? ' unusual' : ' routine'}`).join('<br>')
+    + '<br><i class="rough"></i>rough guess (road / town)<br><i class="home"></i>home';
+  return d;
+};
+legend.addTo(map);
+
+let layer = L.layerGroup().addTo(map), data = [], cats = new Set(), off = new Set(), fitted = false;
+const $ = id => document.getElementById(id);
+const fmt = t => new Date(t * 1000).toLocaleString('en-US', {weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'});
+
+function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+
+function popup(i) {
+  const d = el('div', 'pop');
+  const a = el('a', 't'); a.href = '/incident/' + i.id; a.textContent = i.title; d.append(a);
+  d.append(el('div', 'm', `interest ${i.interest} · ${i.category} · ${i.calls} call${i.calls == 1 ? '' : 's'} · ${fmt(i.first_call_at)}`));
+  d.append(el('div', 'm', `${i.location || 'location unclear'}${i.distance ? ' · ' + i.distance + ' from home' : ''}`));
+  d.append(el('div', 'm', PRECISE.has(i.kind) ? `placed at: ${i.kind}` : `rough: ${i.kind}-level guess`));
+  if (i.summary) d.append(el('div', 's', i.summary));
+  return d;
+}
+
+// Town/local-level guesses all land on the same point: fan them out in a small spiral so each is clickable.
+function spread(rows) {
+  const seen = new Map();
+  return rows.map(i => {
+    const k = i.lat.toFixed(4) + ',' + i.lon.toFixed(4), n = seen.get(k) || 0;
+    seen.set(k, n + 1);
+    if (!n) return [i.lat, i.lon];
+    const a = n * 2.4, r = 0.0012 * Math.sqrt(n);
+    return [i.lat + r * Math.sin(a), i.lon + r * Math.cos(a) * 1.4];
+  });
+}
+
+function draw() {
+  const min = +$('minint').value, nearOnly = $('nearonly').checked;
+  const rows = data.filter(i => i.interest >= min && (!nearOnly || i.near) && !off.has(i.category));
+  const placed = rows.filter(i => i.lat != null).sort((a, b) => a.interest - b.interest);  // big ones on top
+  layer.clearLayers();
+  spread(placed).forEach((pt, n) => {
+    const i = placed[n], precise = PRECISE.has(i.kind);
+    L.circleMarker(pt, {
+      radius: 4 + 1.6 * i.interest, color: precise ? '#11140f' : INTEREST[i.interest], weight: 2,
+      dashArray: precise ? null : '3 3', fillColor: INTEREST[i.interest], fillOpacity: precise ? .9 : .35,
+    }).bindPopup(popup(i)).bindTooltip(i.title).addTo(layer);
+  });
+  const un = rows.filter(i => i.lat == null);
+  $('status').textContent = `${placed.length} incident${placed.length == 1 ? '' : 's'} on the map` +
+    (un.length ? ` · ${un.length} without a usable location (listed below the map)` : '');
+  $('unplaced').querySelector('summary').textContent = `${un.length} not on the map`;
+  const ul = $('unplaced').querySelector('ul'); ul.replaceChildren();
+  un.forEach(i => { const li = el('li'); const a = el('a', null, i.title); a.href = '/incident/' + i.id;
+    li.append(a, el('span', 'dim', ` · ${i.location || 'no location'} · ${fmt(i.first_call_at)}`)); ul.append(li); });
+  if (!fitted && placed.length) { map.fitBounds(L.latLngBounds(placed.map(i => [i.lat, i.lon]).concat(home ? [home] : [])), {padding: [30, 30], maxZoom: 13}); fitted = true; }
+}
+
+function chips() {
+  const box = $('cats'); box.replaceChildren();
+  [...cats].sort().forEach(c => {
+    const s = el('span', 'cat' + (off.has(c) ? '' : ' on'), c); s.tabIndex = 0;
+    const toggle = () => { off.has(c) ? off.delete(c) : off.add(c); chips(); draw(); };
+    s.onclick = toggle; s.onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); } };
+    box.append(s);
+  });
+}
+
+async function load() {
+  $('status').textContent = 'loading…';
+  data = await (await fetch('/api/incidents?days=' + $('days').value)).json();
+  cats = new Set(data.map(i => i.category)); fitted = false;
+  chips(); draw();
+}
+$('days').onchange = () => { history.replaceState(null, '', '?days=' + $('days').value); load(); };
+$('minint').onchange = draw; $('nearonly').onchange = draw;
+load();
+</script>
+{% endblock %}

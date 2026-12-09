@@ -1,0 +1,80 @@
+{% extends "base.html" %}
+{% block title %}Corrections{% endblock %}
+{% block style %}
+  .intro { max-width:760px } .intro p { margin:6px 0 }
+  form.add { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin:10px 0 }
+  table { border-collapse:collapse; width:100%; max-width:900px }
+  td, th { padding:5px 8px; border-bottom:1px solid var(--line); text-align:left }
+  th { color:var(--dim); font-weight:normal; font-size:12px }
+  td.num { text-align:right; font-variant-numeric:tabular-nums }
+  .wrong { color:var(--red); text-decoration:line-through; text-decoration-color:#ff6b5a88 } .right { color:var(--green) }
+  .callbox { background:var(--panel); border:1px solid var(--line); padding:10px 12px; border-radius:3px; max-width:900px }
+  .callbox .words span { cursor:pointer; border-radius:2px; padding:0 1px } .callbox .words span:hover { background:#3a3220 }
+  .callbox .words span.sel { background:#5a4a1c }
+  td form { display:inline }
+{% endblock %}
+{% block main %}
+{% if msg %}<div class="flash">{{ msg }}</div>{% endif %}
+<div class="intro">
+  <p>Fix words Whisper keeps getting wrong. A correction is a whole-word phrase, any capitalization, replaced
+     everywhere: in every transcript already logged, in every new one, and so in search, summaries, place
+     matching and alerts. Whisper's original text is kept, so removing a correction restores it.</p>
+</div>
+
+{% if call %}
+<h2>Call {{ call.id }} · {{ call.channel }} · {{ call.started_at|ts }}</h2>
+<div class="callbox">
+  <div class="words text" id="words">{% for w in (call.transcript or '').split() %}<span>{{ w }}</span> {% endfor %}</div>
+  {% if call.transcript_raw %}<div class="dim" style="margin-top:4px;font-size:12px">Whisper heard: {{ call.transcript_raw }}</div>{% endif %}
+  {% if call.audio_path %}<audio controls preload="none" src="/audio/{{ call.audio_path }}" style="margin-top:6px"></audio>{% endif %}
+  <div class="dim" style="font-size:12px;margin-top:4px">Click the wrong word(s) to fill in the form below.</div>
+</div>
+{% endif %}
+
+<h2>Add a correction</h2>
+<form class="add" method="post" action="/corrections/add">
+  {% if call %}<input type="hidden" name="call" value="{{ call.id }}">{% endif %}
+  <input name="wrong" id="wrong" placeholder="heard (e.g. County Trump)" size="28" required>
+  →
+  <input name="right" placeholder="should be (e.g. County Trunk)" size="28" required>
+  <button>save &amp; apply</button>
+</form>
+
+<h2>Corrections ({{ rules|length }})</h2>
+{% if rules %}
+<table>
+  <tr><th>heard</th><th>replaced with</th><th class="num">calls fixed</th><th>added</th><th></th></tr>
+  {% for r in rules %}
+  <tr><td class="wrong">{{ r.wrong }}</td><td class="right">{{ r.right }}</td>
+      <td class="num"><a href="/?q={{ r.right|urlencode }}">{{ r.calls }}</a></td>
+      <td class="dim">{{ r.created_at|ts }}</td>
+      <td><form method="post" action="/corrections/delete"><input type="hidden" name="wrong" value="{{ r.wrong }}"><button title="remove and restore the original text">remove</button></form></td></tr>
+  {% endfor %}
+</table>
+{% else %}<p class="dim">None yet.</p>{% endif %}
+
+<h2>Suggestions</h2>
+<p class="dim" style="max-width:760px">Words heard at least twice in the last 30 days that look like a local place, department or
+  agency name but aren't spelled like one. Just a hint: check the calls before accepting.</p>
+{% if suggestions %}
+<table>
+  <tr><th>heard</th><th>maybe</th><th class="num">times</th><th></th></tr>
+  {% for heard, meant, n in suggestions %}
+  <tr><td><a href="/?q={{ ('"' ~ heard ~ '"')|urlencode }}&range=30">{{ heard }}</a></td><td>{{ meant }}</td><td class="num">{{ n }}</td>
+      <td><form method="post" action="/corrections/add"><input type="hidden" name="wrong" value="{{ heard }}"><input type="hidden" name="right" value="{{ meant }}"><button>accept</button></form></td></tr>
+  {% endfor %}
+</table>
+{% else %}<p class="dim">Nothing stands out.</p>{% endif %}
+{% endblock %}
+{% block script %}
+<script>
+// click words in the call to build the "heard" phrase (consecutive words join into one phrase)
+const box = document.getElementById('words');
+if (box) box.addEventListener('click', e => {
+  const s = e.target.closest('span'); if (!s) return;
+  s.classList.toggle('sel');
+  const words = [...box.querySelectorAll('span.sel')].map(x => x.textContent.replace(/^[^\w]+|[^\w]+$/g, ''));
+  document.getElementById('wrong').value = words.join(' ');
+});
+</script>
+{% endblock %}

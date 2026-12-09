@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import serial
 
-from . import channels, realtime, tones
+from . import channels, corrections, realtime, tones
 from .db import connect
 from .glg import Reception, parse_glg
 from .segmenter import Call, CallSegmenter
@@ -153,6 +153,7 @@ class Transcriber(threading.Thread):
         model = WhisperModel(CFG["WHISPER_MODEL"], device="cpu", compute_type="int8",
                              cpu_threads=CFG["WHISPER_THREADS"],
                              download_root=str(self.data_dir / "models"))
+        fixes, fixes_at = [], 0.0
         for (cid,) in conn.execute("SELECT id FROM calls WHERE transcribed_at IS NULL"
                                    " OR transcribe_error IS NOT NULL ORDER BY id"):
             self.q.put(cid)
@@ -181,9 +182,12 @@ class Transcriber(threading.Thread):
                     initial_prompt=CFG["WHISPER_PROMPT"],
                 )
                 # Drop segments whisper itself thinks are not speech (it hallucinates on static).
-                text = " ".join(s.text.strip() for s in segs if s.no_speech_prob < 0.6).strip()
-                conn.execute("UPDATE calls SET transcript=?, transcribed_at=?, transcribe_error=NULL"
-                             " WHERE id=?", (text, time.time(), cid))
+                raw = " ".join(s.text.strip() for s in segs if s.no_speech_prob < 0.6).strip()
+                if time.time() - fixes_at > 60:
+                    fixes, fixes_at = corrections.load(conn), time.time()
+                text = corrections.apply(raw, fixes)
+                conn.execute("UPDATE calls SET transcript=?, transcript_raw=?, transcribed_at=?, transcribe_error=NULL"
+                             " WHERE id=?", (text, raw if text != raw else None, time.time(), cid))
                 log.info("call %d transcribed in %.1fs: %s", cid, time.time() - t0, text[:120])
                 conn.commit()
                 try:

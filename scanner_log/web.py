@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -12,7 +13,7 @@ from flask import Flask, abort, jsonify, redirect, render_template, request, sen
 from markupsafe import Markup, escape
 
 from . import channels as chan
-from . import config, conversations, geo, realtime, system, tones
+from . import config, conversations, corrections, geo, realtime, search, system, tones, trends
 from .db import connect
 
 DATA_DIR = Path(os.environ.get("DATA_DIR", "/var/lib/scanner-log"))
@@ -53,9 +54,12 @@ def fmt_hms(t):
 
 @app.template_filter("hl")
 def highlight(text, q):
+    """Mark search terms (word prefixes / phrases, as the search matched them)."""
     text = str(escape(text))
-    if q:
-        text = re.sub(re.escape(str(escape(q))), lambda m: f"<mark>{m.group(0)}</mark>", text, flags=re.I)
+    terms = search.highlight_terms(q) if q else []
+    if terms:
+        alts = sorted((r"\s+".join(re.escape(str(escape(w))) for w in t.split()) for t in terms), key=len, reverse=True)
+        text = re.sub(r"(?<!\w)(?:" + "|".join(alts) + r")[\w'-]*", lambda m: f"<mark>{m.group(0)}</mark>", text, flags=re.I)
     return Markup(text)
 
 
@@ -73,11 +77,20 @@ def bounds(day: datetime) -> tuple[float, float]:
 
 # ------------------------------------------------------------------ all calls
 
-def query_calls(args, after_id: int | None = None):
+RANGES = {"1": 1, "7": 7, "30": 30, "90": 90}
+
+
+def call_filters(args, after_id: int | None = None, fts: bool = True) -> tuple[list[str], list]:
     where, params = [], []
     if q := args.get("q", "").strip():
-        where.append("(c.transcript LIKE ? OR c.channel LIKE ? OR c.department LIKE ? OR c.freq_tgid LIKE ?)")
-        params += [f"%{q}%"] * 4
+        m = search.fts_query(q) if fts else None
+        if m:
+            where.append("c.id IN (SELECT rowid FROM calls_fts WHERE calls_fts MATCH ?)")
+            params.append(m)
+        else:
+            like = f"%{q.strip(chr(34))}%"
+            where.append("(c.transcript LIKE ? OR c.channel LIKE ? OR c.department LIKE ? OR c.freq_tgid LIKE ?)")
+            params += [like] * 4
     for col in ("system", "department", "channel"):
         if v := args.get(col):
             where.append(f"c.{col} = ?")
@@ -86,12 +99,46 @@ def query_calls(args, after_id: int | None = None):
         lo, hi = bounds(parse_day(d))
         where.append("c.started_at >= ? AND c.started_at < ?")
         params += [lo, hi]
+    elif (r := args.get("range")) in RANGES:
+        where.append("c.started_at >= ?")
+        params.append(time.time() - RANGES[r] * 86400)
+    if args.get("near"):
+        where.append("c.id IN (SELECT ic.call_id FROM incident_calls ic JOIN incidents i ON i.id=ic.incident_id "
+                     "WHERE i.near=1)")
+    if args.get("paged"):
+        where.append("c.id IN (SELECT call_id FROM call_tones)")
+    if args.get("hidelog"):
+        where.append("c.mode IS NULL")
     if after_id is not None:
         where.append("c.id > ?")
         params.append(after_id)
     if before := args.get("before", type=int):
         where.append("c.id < ?")
         params.append(before)
+    return where, params
+
+
+def query_calls(args, after_id: int | None = None):
+    try:
+        return _query_calls(args, after_id, fts=True)
+    except sqlite3.OperationalError:   # odd FTS input: plain substring search instead
+        return _query_calls(args, after_id, fts=False)
+
+
+def count_calls(args) -> int | None:
+    if not any(args.get(k) for k in ("q", "near", "paged", "range", "date", "system", "department", "channel")):
+        return None
+    for fts in (True, False):
+        try:
+            where, params = call_filters(args, fts=fts)
+            return db().execute("SELECT COUNT(*) FROM calls c WHERE " + " AND ".join(where), params).fetchone()[0]
+        except sqlite3.OperationalError:
+            continue
+    return None
+
+
+def _query_calls(args, after_id: int | None, fts: bool):
+    where, params = call_filters(args, after_id, fts)
     sql = ("SELECT c.*, i.id AS incident_id, i.title AS incident_title, i.near AS incident_near FROM calls c "
            "LEFT JOIN incident_calls ic ON ic.call_id = c.id LEFT JOIN incidents i ON i.id = ic.incident_id")
     sql += (" WHERE " + " AND ".join(where) if where else "") + " GROUP BY c.id ORDER BY c.id DESC LIMIT ?"
@@ -114,7 +161,8 @@ def index():
     opts = {c: [r[0] for r in db().execute(
         f"SELECT {c} FROM calls WHERE {c} != '' GROUP BY {c} ORDER BY COUNT(*) DESC LIMIT 200")]
         for c in ("system", "department", "channel")}
-    return render_template("index.html", calls=calls, opts=opts, args=request.args, page=PAGE, nav="calls")
+    return render_template("index.html", calls=calls, opts=opts, args=request.args, page=PAGE, nav="calls",
+                           total=count_calls(request.args))
 
 
 # ------------------------------------------------------------------ today / incidents
@@ -381,6 +429,113 @@ def tones_name():
     label = tones.fmt_pair((a, b))
     return redirect(f"/tones?msg={label}: " + (f"named {name}" + (" (real-time alert when paged)" if near else "")
                                                if name else "name removed"))
+
+
+# ------------------------------------------------------------------ incident map
+
+MAP_RANGES = {"1": 1, "7": 7, "30": 30, "90": 90}
+
+
+@app.route("/api/incidents")
+def api_incidents():
+    """Incidents in the last ?days= (default 7) with their map estimate (geo.py), newest first."""
+    days = MAP_RANGES.get(request.args.get("days", "7"), 7)
+    since = time.time() - days * 86400
+    rows = [dict(r) for r in db().execute(
+        "SELECT i.*, COUNT(ic.call_id) AS ncalls FROM incidents i JOIN incident_calls ic ON ic.incident_id=i.id "
+        "WHERE i.first_call_at >= ? GROUP BY i.id ORDER BY i.first_call_at DESC", (since,))]
+    out = []
+    for r in rows:
+        g = geo.describe(r) or {}
+        out.append({"id": r["id"], "title": r["title"], "summary": r["summary"], "category": r["category"],
+                    "interest": r["interest"], "near": bool(r["near"]), "first_call_at": r["first_call_at"],
+                    "calls": r["ncalls"], "location": r["location"], "lat": r["geo_lat"], "lon": r["geo_lon"],
+                    "kind": r["geo_kind"], "label": r["geo_label"], "distance": g.get("text"), "maps": g.get("maps")})
+    return jsonify(out)
+
+
+@app.route("/map")
+def map_view():
+    return render_template("map.html", nav="map", home=config.home_latlon(), ranges=MAP_RANGES,
+                           days=request.args.get("days", "7"))
+
+
+# ------------------------------------------------------------------ trends
+
+TREND_RANGES = (14, 30, 90)
+
+
+@app.route("/api/trends")
+def api_trends():
+    days = request.args.get("days", 30, type=int)
+    return jsonify(trends.build(db(), days if days in TREND_RANGES else 30))
+
+
+@app.route("/trends")
+def trends_view():
+    days = request.args.get("days", 30, type=int)
+    days = days if days in TREND_RANGES else 30
+    rules = chan.load_rules(db())
+    t = trends.build(db(), days)
+    for c in t["channels"]:
+        c["mode"] = chan.mode_for(rules, c["department"], c["channel"])
+    return render_template("trends.html", nav="trends", t=t, ranges=TREND_RANGES, days=days)
+
+
+# ------------------------------------------------------------------ transcript corrections
+
+_suggest_cache: dict = {"at": 0.0, "items": []}
+
+
+def correction_suggestions() -> list[tuple[str, str, int]]:
+    if time.time() - _suggest_cache["at"] < 600:
+        return _suggest_cache["items"]
+    from . import places
+    names = [p.name for p in places.load_places()] + [config.HOME_NAME]
+    names += [r[0] for r in db().execute("SELECT DISTINCT department FROM calls UNION SELECT DISTINCT channel FROM calls")]
+    names += [r[0] for r in db().execute("SELECT name FROM tone_names")]
+    texts = [r[0] for r in db().execute("SELECT transcript FROM calls WHERE started_at>=? AND transcript != ''",
+                                        (time.time() - 30 * 86400,))]
+    existing = {r[0].lower() for r in db().execute("SELECT wrong FROM corrections")}
+    items = corrections.suggest(texts, corrections.vocabulary(names), existing)
+    _suggest_cache.update(at=time.time(), items=items)
+    return items
+
+
+@app.route("/corrections")
+def corrections_view():
+    call = None
+    if cid := request.args.get("call", type=int):
+        r = db().execute("SELECT id, started_at, channel, transcript, transcript_raw, audio_path FROM calls WHERE id=?",
+                         (cid,)).fetchone()
+        call = dict(r) if r else None
+    rules = [dict(r) for r in db().execute("SELECT * FROM corrections ORDER BY created_at DESC")]
+    n = corrections.counts(db())
+    for r in rules:
+        r["calls"] = n.get(r["wrong"], 0)
+    return render_template("corrections.html", nav="corrections", rules=rules, call=call,
+                           suggestions=correction_suggestions(), msg=request.args.get("msg"))
+
+
+@app.post("/corrections/add")
+def corrections_add():
+    wrong, right = request.form.get("wrong", ""), request.form.get("right", "")
+    try:
+        changed = corrections.add(db(), wrong, right)
+    except ValueError as e:
+        return redirect(f"/corrections?msg=Not saved: {e}.")
+    _suggest_cache["at"] = 0.0
+    back = request.form.get("call")
+    return redirect(f"/corrections?msg=“{' '.join(wrong.split())}” → “{right.strip()}”: {changed} transcript(s) updated."
+                    + (f"&call={back}" if back else ""))
+
+
+@app.post("/corrections/delete")
+def corrections_delete():
+    wrong = request.form["wrong"]
+    restored = corrections.remove(db(), wrong)
+    _suggest_cache["at"] = 0.0
+    return redirect(f"/corrections?msg=Removed “{wrong}”: {restored} transcript(s) back to what Whisper heard.")
 
 
 # ------------------------------------------------------------------ API + audio
